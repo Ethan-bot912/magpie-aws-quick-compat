@@ -119,7 +119,7 @@ inner JSON 形如 `{"type": "…", "payload": {…}}`。常用类型：
   "payload": {
     "thread_id": "<client-chosen id, e.g. uuid>",
     "text": "<整条用户输入>",
-    "system_prompt": "<可选的逐轮 system 覆盖>",        // 已实测生效
+    "system_prompt": "<逐轮人设覆盖；内容读不到，见 §5>",
     "custom_prompt": "<可选的逐轮指令>",                // 已实测生效
     "message_id": "<uuid>",
     "agent_mode": "fast|balanced|smart|advanced",
@@ -199,9 +199,9 @@ Quick 自有 agent 工具的服务端执行过程，`message_complete.tool_calls
 
 可行的桥接（插件采用，已实测跑通）：
 
-1. 把 OpenAI `tools[]` 的工具清单放进 `user_message.payload.text`，调用格式和
-   `tool_choice` 放进 `custom_prompt`。
-   默认同时置 `web_search_enabled:false`，减少模型调用自带联网工具"抢答"。
+1. 把 OpenAI `tools[]` + `tool_choice` 渲染成一段 `[Tool-use convention]` 指令，
+   拼进 `user_message.payload.text`（协议没有 system-prompt 通道，只能走正文）。
+   同时置 `web_search_enabled:false`，减少模型调用自带联网工具"抢答"。
 2. 模型把调用输出为纯文本 `<tool_call>{"name":…,"arguments":{…}}</tool_call>`
    （tag 可能跨 `text_delta` 切分，插件做了 holdback 解析，见 `lib/tools.mjs`）。
 3. 解析结果映射为 OpenAI `tool_calls`；`finish_reason:"tool_calls"`。
@@ -230,9 +230,9 @@ OpenAI `tool_calls`。
 3. `POST {base}qbs-event`，请求体 `{"eventType":"invokeAgent","eventBody":
    {"invokeAgent":{"path":"files/upload/<threadId>","queryParams":
    {"_method":"POST"},"body":{"attachmentId":…},"workingSessionId":<uuid>,
-   "outpostId":<uuid>}}}`。`outpostId` 必须是非空随机 UUID（传空 → HTTP
-   500 校验错误），但**不需要**和 WebSocket 的 outpostId 一致——socket
-   继续用自己的（空）id；`workingSessionId` 可以是任意新 UUID。响应里
+   "outpostId":<uuid>}}}`。`outpostId` 必须是非空 UUID（传空 → HTTP
+   500 校验错误），但**不需要**和 WebSocket 的 outpostId 一致（插件传的是
+   账号的设备 ID，取不到时才用随机值）；`workingSessionId` 可以是任意新 UUID。响应里
    `eventResponse.invokeAgentResponse` 可能是对象或 JSON 字符串；有
    `.api_response` 就再解一层，`status`（存在时）须为 2xx，`.body` 也
    可能是对象或 JSON 字符串——文件路径取 `body.path ||
@@ -270,6 +270,13 @@ OpenAI `tool_calls`。
 人设/surface 片段（带一个极短的 `system_prompt` 时总 prompt 约 69k → 62k）；
 约 62k 的核心部分（内置工具定义等）始终存在。会加载更小工具集的其它
 `surfaceType`（`INBOUND_MCP`、`WEB`、`TEAMS`）用桌面端 token 握手时会被拒绝。
+
+本地 outpost 实测使用 Smart 时，指令长度为 124 字节和 40 KiB 两种情况下，
+模型都未能从 `system_prompt` 复述测试标签，改用 `custom_prompt` 后均能复述
+开头和末尾的两个标签。在直连（OAuth）会话上用两个账号、Smart 和 Fast 复测：
+放在 `system_prompt` 里的标签 8 次都没读到，放在 `custom_prompt` 里 8 次全对。
+适配器使用后者传入调用方的指令，并保留简短的人设覆盖。
+权限审核保留完整策略：策略超过单帧上限时，会以几条 user_message 原样预热进专用线程的历史（按策略哈希缓存，约 40 次审核或累计约 384 KB 待审记录后轮换，并发检查用小线程池），审核轮只携带待审记录和一条短指令。超过约 8 块（约 400 KB）的策略仍按 HTTP 413 失败关闭。
 
 ## 6. 已知坑
 

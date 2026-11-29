@@ -38,21 +38,23 @@
  *   headerWaitMs  streaming: send headers after this long even before first output (default 10000; 0 = wait for output)
  *   idleTimeoutMs abort a turn with no Quick progress for this long (default 300000; 0 = off); keepalives don't count
  *   showQuickTools surface Quick's own tool_start events as [Quick: name] reasoning lines (default true)
+ *   stableDeviceId direct sessions send a stable per-account device id as outpostId, like the desktop (default true; false = empty)
  *   log          function(line) for plugin diagnostics
  *
  * Models are Quick's agent modes, not raw model ids:
  *   fast / balanced / smart / advanced  (X-Magpie-Effort maps to thinking_effort)
  */
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { createOutpostManager } from './lib/outpost.mjs'
 import { handleChatCompletions, handleModels } from './lib/handler.mjs'
 import { createSessionStore, SESSION_DEFAULTS } from './lib/sessions.mjs'
 import { MODELS } from './lib/translate.mjs'
 import {
   createSessionStore as createOAuthStore, createDirectBackend,
-  startOAuthLogin, takeDiscovery, keyForSession, OAuthError, defaultStoreDir,
+  startOAuthLogin, takeDiscovery, keyForSession, accountIdentity, OAuthError, defaultStoreDir, oauthDeviceId, isDeviceId,
 } from './lib/oauth.mjs'
-import { createCredManBackend, loadCredManSession } from './lib/credman.mjs'
+import { createCredManBackend, loadCredManSession, credManDeviceId } from './lib/credman.mjs'
 import { quickUsage } from './lib/usage.mjs'
 
 const PROVIDER = 'aws-quick'
@@ -158,8 +160,8 @@ function makeSessions(opts) {
   const ttlMs = Number(opts.sessionTtlMs) > 0 ? Number(opts.sessionTtlMs) : SESSION_DEFAULTS.ttlMs
   const max = Number(opts.sessionMax) > 0 ? Math.floor(Number(opts.sessionMax)) : SESSION_DEFAULTS.max
   // Persist to disk: plugin hosts may re-instantiate per request/session, and
-  // an in-memory-only store would drop every cached thread each time. Cache
-  // entries hold IDs, anchors and tool fingerprints. Message content stays in memory.
+  // an in-memory-only store would drop every cached thread each time. Only
+  // hashes + threadIds are written — never message content.
   const dir = opts.sessionDir || defaultStoreDir()
   return createSessionStore({ ttlMs, max, file: path.join(dir, 'thread-sessions.json') })
 }
@@ -172,6 +174,9 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
   // over the stored token directly (no outpost; OAuth rotates its refresh
   // token in the session file, Credential Manager writes refreshed tokens
   // back to the app's own credential); otherwise the spawned local outpost.
+  // Direct sessions send a stable per-account device id as outpostId, like
+  // the desktop does (stableDeviceId:false restores the empty value).
+  const stableDeviceId = opts.stableDeviceId !== false
   function backendFor(auth) {
     const key = auth?.type === 'api' ? auth.key : undefined
     if (!key) return null
@@ -180,13 +185,18 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
       const backend = createDirectBackend({
         load: () => store.get(key),
         persist: (s) => store.set(key, s),
+        deviceId: stableDeviceId ? oauthDeviceId(store, key) : undefined,
         fetchImpl: opts.fetchImpl,
         log: opts.log,
       })
       return { key, apiKey: 'aws-quick-oauth', mgr: { ensure: () => backend.ensure() } }
     }
     if (auth?.metadata?.mode === 'local-credman') {
-      const backend = createCredManBackend({ fetchImpl: opts.fetchImpl, log: opts.log })
+      const backend = createCredManBackend({
+        fetchImpl: opts.fetchImpl,
+        log: opts.log,
+        deviceId: stableDeviceId ? credManDeviceId({ dir: opts.sessionDir || undefined }) : undefined,
+      })
       return { key, apiKey: 'aws-quick-local', mgr: { ensure: () => backend.ensure() } }
     }
     return { key, apiKey: 'aws-quick-local', mgr: outpostMgr }
@@ -196,9 +206,11 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
   function saveOAuthSession(sess) {
     const store = createOAuthStore({ dir: opts.sessionDir })
     const key = keyForSession(sess)
-    store.set(key, sess)
-    const who = sess.email || sess.display_name || sess.aws_account_id || ''
-    return { type: 'success', key, metadata: { mode: 'oauth', account: who } }
+    // Re-login to the same account keeps its device id; a new account gets one.
+    const prev = store.get(key)?.device_id
+    store.set(key, { ...sess, device_id: isDeviceId(prev) ? prev : sess.device_id || randomUUID() })
+    const id = accountIdentity(sess, key)
+    return { type: 'success', key, ...(id.accountId ? { accountId: id.accountId } : {}), metadata: { mode: 'oauth', ...id.metadata } }
   }
   const startOAuthOpts = (signal, extra = {}) => ({
     stage: opts.buildStage || 'prod',
@@ -321,6 +333,10 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
 
     auth: {
       provider: PROVIDER,
+      // QuickSocket multiplexes turns on one connection by thread_id (verified
+      // live: 8 concurrent turns all finished in parallel), so per-account
+      // serialization here only starved single-account users — parallel
+      // subagents and auto-mode checks queued FIFO behind the longest turn.
       maxConcurrency: 8,
       methods: [
         oauthSignIn({
@@ -348,8 +364,9 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
                   // expired token triggers OIDC refresh + credman write-back.
                   const backend = createCredManBackend({ fetchImpl: opts.fetchImpl, log: opts.log })
                   await backend.session()
-                  const who = sess.email || sess.display_name || sess.aws_account_id || ''
-                  return { type: 'success', key: 'aws-quick-local', metadata: { mode: 'local-credman', account: who } }
+                  // No per-account key here, so only an email may identify the account.
+                  const id = accountIdentity(sess)
+                  return { type: 'success', key: 'aws-quick-local', ...(id.accountId ? { accountId: id.accountId } : {}), metadata: { mode: 'local-credman', ...id.metadata } }
                 }
               } catch {}
             }

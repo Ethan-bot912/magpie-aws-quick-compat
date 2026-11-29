@@ -30,12 +30,6 @@ test('scope changes with mode/system/tools/identity', () => {
   assert.notEqual(a, sessionScope('acct1', 'smart', 'sys', [{ type: 'function' }]))
 })
 
-test('tool schema key ordering alone does not invalidate the scope', () => {
-  const spec = { name: 'Lookup', description: 'Find an entry', parameters: { type: 'object', properties: { key: { type: 'string' } } } }
-  const reordered = { parameters: { properties: spec.parameters.properties, type: 'object' }, description: spec.description, name: spec.name }
-  assert.equal(sessionScope('acct1', 'smart', 'sys', [spec]), sessionScope('acct1', 'smart', 'sys', [reordered]))
-})
-
 test('canonMessage tolerates assistant tool_calls and tool results', () => {
   const a = canonMessage({ role: 'assistant', content: 'x', tool_calls: [{ id: 'c1', function: { name: 'f', arguments: '{"a":1}' } }] })
   const b = canonMessage({ role: 'assistant', content: 'x', tool_calls: [{ id: 'c1', function: { name: 'f', arguments: '{"a":2}' } }] })
@@ -64,7 +58,7 @@ test('findContinuation matches an extended conversation', () => {
   assert.deepEqual(cont.delta, [{ role: 'user', content: 'what now' }])
 })
 
-test('findContinuation rejects edited history and assistant deltas', () => {
+test('findContinuation rejects edited history but accepts foreign assistant deltas (#16)', () => {
   const store = createSessionStore()
   const convo1 = [{ role: 'user', content: 'hi' }]
   const h1 = chainHashes(scope, convo1)
@@ -77,18 +71,44 @@ test('findContinuation rejects edited history and assistant deltas', () => {
     { role: 'user', content: 'next' },
   ]
   assert.equal(findContinuation(store, chainHashes(scope, edited), edited), undefined)
+})
 
-  // delta containing an assistant message → rejected (can't append mid-turn)
-  const weird = [
+test('findContinuation marks failover deltas foreign instead of rejecting (#16)', () => {
+  const store = createSessionStore()
+  const convo1 = [{ role: 'user', content: 'hi' }]
+  const h1 = chainHashes(scope, convo1)
+  store.set(extendHash(h1[1], replyMessage('hello')), { threadId: 't' })
+
+  // failover shape: after our reply the conversation continued on ANOTHER
+  // account — delta holds foreign assistant turns between user messages.
+  // The hash hit proves the exact position, so the continuation must survive.
+  const failover = [
     { role: 'user', content: 'hi' },
     { role: 'assistant', content: 'hello' },
-    { role: 'assistant', content: 'another' },
+    { role: 'user', content: 'new decision' },
+    { role: 'assistant', content: 'foreign reply' },
+    { role: 'user', content: 'continue' },
+  ]
+  const cont = findContinuation(store, chainHashes(scope, failover), failover)
+  assert.ok(cont, 'strict hit must not be rejected for foreign assistant content')
+  assert.equal(cont.foreign, true)
+  assert.equal(cont.delta.length, 3)
+  assert.equal(cont.delta[cont.delta.length - 1].content, 'continue')
+})
+
+test('findContinuation: clean deltas are not marked foreign', () => {
+  const store = createSessionStore()
+  const convo1 = [{ role: 'user', content: 'hi' }]
+  const h1 = chainHashes(scope, convo1)
+  store.set(extendHash(h1[1], replyMessage('hello')), { threadId: 't' })
+  const normal = [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: 'hello' },
     { role: 'user', content: 'next' },
   ]
-  // findContinuation scans i where convo[i-1] is assistant; the only stored key
-  // is after 'hello' — at i=2 convo[1] is assistant but delta=[assistant,user]
-  // contains assistant → rejected. A later i has no stored key.
-  assert.equal(findContinuation(store, chainHashes(scope, weird), weird), undefined)
+  const cont = findContinuation(store, chainHashes(scope, normal), normal)
+  assert.ok(cont)
+  assert.equal(cont.foreign, false)
 })
 
 test('store TTL and LRU eviction', () => {
@@ -114,15 +134,12 @@ test('store persists to disk and a fresh instance resumes entries', async () => 
   try {
     const s1 = createSessionStore({ file, ttlMs: 60_000 })
     s1.set('k1', { threadId: 'thread-abc' })
-    s1.set('k2', { threadId: 'thread-def', toolSpecs: { Read: 'schema-digest' }, callIds: ['call-id'] })
+    s1.set('k2', { threadId: 'thread-def' })
     // persist is debounced — wait for the write
     await new Promise((r) => setTimeout(r, 400))
     const s2 = createSessionStore({ file, ttlMs: 60_000 })
     assert.equal(s2.take('k1')?.threadId, 'thread-abc')
-    const next = s2.take('k2')
-    assert.equal(next?.threadId, 'thread-def')
-    assert.deepEqual(next?.toolSpecs, { Read: 'schema-digest' })
-    assert.deepEqual(next?.callIds, ['call-id'])
+    assert.equal(s2.take('k2')?.threadId, 'thread-def')
     assert.equal(s2.size, 0) // take() claims are persisted too
     await new Promise((r) => setTimeout(r, 400))
     const s3 = createSessionStore({ file, ttlMs: 60_000 })

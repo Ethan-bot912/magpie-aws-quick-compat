@@ -96,7 +96,7 @@ test('capText truncates by bytes with marker and respects budget', () => {
   assert.ok(cjk.includes('truncated'))
 })
 
-test('renderTranscript drops oldest history first, keeps final user turn', () => {
+test('renderTranscript keeps the opening user message, drops the middle, keeps final user turn', () => {
   const messages = [
     { role: 'user', content: 'OLD-QUESTION-' + 'a'.repeat(3000) },
     { role: 'assistant', content: 'OLD-ANSWER-' + 'b'.repeat(3000) },
@@ -108,9 +108,9 @@ test('renderTranscript drops oldest history first, keeps final user turn', () =>
   const out = renderTranscript(messages, 'sys', { maxBytes: 8000, stats })
   assert.ok(stats.truncated)
   assert.ok(out.endsWith('FINAL-QUESTION')) // current turn never dropped
-  assert.ok(!out.includes('OLD-QUESTION')) // oldest dropped
-  assert.ok(out.includes('RECENT-QUESTION') || out.includes('RECENT-ANSWER') || out.includes('recent'))
-  assert.ok(out.includes('earlier message(s) omitted'))
+  assert.ok(out.includes('OLD-QUESTION')) // opening message (task / compaction summary) is pinned
+  assert.ok(!out.includes('OLD-ANSWER')) // the middle goes first
+  assert.ok(out.indexOf('OLD-QUESTION') < out.indexOf('earlier message(s) omitted'))
   assert.ok(byteLen(out) <= 8000)
 })
 
@@ -121,31 +121,21 @@ test('renderTranscript caps oversized system prompt and user turn', () => {
   assert.ok(stats.truncated)
   assert.ok(out.includes('[truncated]'))
   assert.ok(byteLen(out) <= UPSTREAM_TEXT_LIMIT)
-  assert.ok(out.endsWith('[truncated]')) // user turn itself was capped
+  assert.ok(out.includes('[middle truncated]')) // user turn cut in the middle…
+  assert.ok(out.endsWith('u')) // …so its end survives
 })
 
-test('renderDelta preserves a tool result over 16KB when it fits the available frame', () => {
-  const result = 'F'.repeat(30 * 1024)
+test('renderDelta caps oversized tool results per block', () => {
   const delta = [
-    { role: 'tool', tool_call_id: 'c1', name: 'read', content: result },
+    { role: 'tool', tool_call_id: 'c1', name: 'read', content: 'F'.repeat(30 * 1024) },
     { role: 'user', content: 'next' },
   ]
   const stats = {}
-  const out = renderDelta(delta, { maxBytes: 40 * 1024, stats })
-  assert.equal(out, `[tool_result read c1]\n${result}\n\nnext`)
-  assert.equal(stats.truncated, undefined)
-})
-
-test('renderDelta keeps the user question when a tool result has almost no room', () => {
-  const question = 'What does this mean?'
-  const delta = [
-    { role: 'user', content: question },
-    { role: 'tool', tool_call_id: 'c1', name: 'read', content: 'F'.repeat(8 * 1024) },
-  ]
-  const out = renderDelta(delta, { maxBytes: 128 })
-  assert.ok(byteLen(out) <= 128)
-  assert.ok(out.includes(question))
+  const out = renderDelta(delta, { stats })
+  assert.ok(stats.truncated)
   assert.ok(out.includes('[tool_result read c1]'))
+  assert.ok(out.includes('next'))
+  assert.ok(byteLen(out) < 20 * 1024) // 16KB cap + small user msg
 })
 
 test('renderDelta shares the budget across parallel tool results instead of dropping the oldest', () => {
@@ -284,4 +274,114 @@ test('pickImages upload caps: count, per-image size and total bytes', () => {
   const r4 = pickImages([{ role: 'user', content: [imgPart(two), imgPart(two)] }], 1024, { upload: true })
   assert.equal(r4.toUpload.length, 1)
   assert.equal(r4.skipped, 1)
+})
+
+test('compaction summary survives a tight budget; stale file reminders in history are squeezed', () => {
+  const summary = 'SUMMARY-START This session is being continued. Server IP 10.1.2.3. ' + 'x'.repeat(6000) + ' SUMMARY-END'
+  const reminder = '<system-reminder>FILE-HEAD ' + 'f'.repeat(30 * 1024) + ' FILE-TAIL</system-reminder>'
+  const messages = [
+    { role: 'user', content: summary },
+    { role: 'assistant', content: 'ok' },
+    { role: 'user', content: 'please look ' + reminder },
+    { role: 'assistant', content: 'MIDDLE-ANSWER ' + 'm'.repeat(20 * 1024) },
+    { role: 'user', content: 'NOW-DO-THIS' },
+  ]
+  const out = renderTranscript(messages, '', { maxBytes: 20 * 1024 })
+  assert.ok(byteLen(out) <= 20 * 1024)
+  assert.ok(out.includes('SUMMARY-START') && out.includes('SUMMARY-END'), 'pinned summary kept whole when it fits')
+  assert.ok(out.endsWith('NOW-DO-THIS'))
+  assert.ok(!out.includes('f'.repeat(4096)), 'file reminder squeezed, not 30 KB')
+})
+
+test('renderDelta gives the current turn head and tail, not just the head', () => {
+  const big = 'TASK-HEAD ' + 'b'.repeat(40 * 1024) + ' TASK-TAIL'
+  const out = renderDelta([{ role: 'user', content: big }], { maxBytes: 60 * 1024 })
+  assert.ok(out.includes('TASK-HEAD') && out.includes('TASK-TAIL'))
+  assert.ok(byteLen(out) <= 60 * 1024)
+})
+
+test('renderDelta: foreign failover turns render as transcript (#16)', () => {
+  const delta = [
+    { role: 'user', content: 'new decision' },
+    { role: 'assistant', content: 'foreign reply', tool_calls: [{ id: 'c1', function: { name: 'Write', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'file written' },
+    { role: 'user', content: 'continue' },
+  ]
+  const out = renderDelta(delta)
+  // header note explains the injected history
+  assert.ok(out.startsWith('[since your last reply the conversation continued elsewhere'))
+  // earlier user messages are transcript-prefixed, assistant lines rendered with calls
+  assert.ok(out.includes('user: new decision'))
+  assert.ok(out.includes('assistant: foreign reply'))
+  assert.ok(out.includes('[called tool Write('))
+  assert.ok(out.includes('file written'))
+  // the final user message stays bare — it is the current turn, not history
+  assert.ok(out.trimEnd().endsWith('continue'))
+  assert.ok(!out.includes('user: continue'))
+})
+
+test('renderDelta: clean deltas never get the foreign treatment', () => {
+  const out = renderDelta([{ role: 'user', content: 'plain question' }])
+  assert.equal(out, 'plain question')
+})
+
+test('renderDelta lets large single or parallel tool results use the available finite maxBytes budget', () => {
+  // Single 40KB file in a 55KB budget stays completely untruncated (no premature 16KB cap).
+  const single = [{ role: 'tool', tool_call_id: 'c1', name: 'Read', content: 'A'.repeat(40 * 1024) }]
+  const s1 = {}
+  const out1 = renderDelta(single, { maxBytes: 55 * 1024, stats: s1 })
+  assert.equal(s1.truncated, undefined)
+  assert.ok(out1.includes('A'.repeat(40 * 1024)))
+
+  // Two parallel 24KB files in a 55KB budget both survive untruncated.
+  const pair = [
+    { role: 'tool', tool_call_id: 'c1', name: 'Read', content: 'X'.repeat(24 * 1024) },
+    { role: 'tool', tool_call_id: 'c2', name: 'Read', content: 'Y'.repeat(24 * 1024) },
+  ]
+  const s2 = {}
+  const out2 = renderDelta(pair, { maxBytes: 55 * 1024, stats: s2 })
+  assert.equal(s2.truncated, undefined)
+  assert.ok(out2.includes('X'.repeat(24 * 1024)))
+  assert.ok(out2.includes('Y'.repeat(24 * 1024)))
+
+  // 40KB tool result + 20KB user question in a 30KB budget: user stays intact, tool gets ~10KB.
+  const q = 'Q'.repeat(20 * 1024)
+  const mixed = [
+    { role: 'tool', tool_call_id: 'c1', name: 'Read', content: 'HEAD' + 'T'.repeat(40 * 1024) + 'TAIL' },
+    { role: 'user', content: q },
+  ]
+  const s3 = {}
+  const out3 = renderDelta(mixed, { maxBytes: 30 * 1024, stats: s3 })
+  assert.equal(s3.truncated, true)
+  assert.ok(byteLen(out3) <= 30 * 1024)
+  assert.ok(out3.endsWith(q), 'user question must stay untruncated')
+  assert.ok(out3.includes('HEAD') && out3.includes('TAIL'), 'tool result keeps head + tail in remaining room')
+})
+
+test('renderTranscript and renderDelta map tool names without mutating input messages', () => {
+  const mapToolName = (n) => (n === 'web_search' ? 'client_web_search' : n)
+  const msgs = [
+    { role: 'user', content: 'search' },
+    { role: 'assistant', content: [{ type: 'tool_use', name: 'web_search', input: { q: 'test' } }], tool_calls: [{ id: 'c1', type: 'function', function: { name: 'web_search', arguments: '{"q":"test"}' } }] },
+    { role: 'tool', tool_call_id: 'c1', name: 'web_search', content: 'result body' },
+    { role: 'user', content: 'follow up' },
+  ]
+  const transcript = renderTranscript(msgs, '')
+  assert.ok(transcript.includes('[called tool web_search('))
+  const mappedTranscript = renderTranscript(msgs, '', { mapToolName })
+  assert.ok(mappedTranscript.includes('[called tool client_web_search({"q":"test"})]'))
+  assert.ok(mappedTranscript.includes('[tool_result client_web_search c1]'))
+  assert.ok(!mappedTranscript.includes('[tool_result web_search c1]'))
+
+  const delta = [
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c2', type: 'function', function: { name: 'web_search', arguments: '{"q":"x"}' } }] },
+    { role: 'tool', tool_call_id: 'c2', name: 'web_search', content: 'ok' },
+    { role: 'user', content: 'next' },
+  ]
+  const mappedDelta = renderDelta(delta, { mapToolName })
+  assert.ok(mappedDelta.includes('[called tool client_web_search({"q":"x"})]'))
+  assert.ok(mappedDelta.includes('[tool_result client_web_search c2]'))
+  assert.equal(msgs[1].tool_calls[0].function.name, 'web_search')
+  assert.equal(msgs[2].name, 'web_search')
+  assert.equal(delta[1].name, 'web_search')
 })

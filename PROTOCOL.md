@@ -122,7 +122,7 @@ Inner JSON looks like `{"type": "…", "payload": {…}}`. Common types:
   "payload": {
     "thread_id": "<client-chosen id, e.g. uuid>",
     "text": "<the whole user input>",
-    "system_prompt": "<optional per-turn system override>",  // verified live
+    "system_prompt": "<per-turn persona override; its content is NOT recalled — see §5>",
     "custom_prompt": "<optional per-turn instruction>",       // verified live
     "message_id": "<uuid>",
     "agent_mode": "fast|balanced|smart|advanced",
@@ -208,8 +208,9 @@ serves its own tool loop — an external `user_message` cannot inject a
 
 The workable bridge (adopted by the plugin, verified end-to-end):
 
-1. Send the OpenAI `tools[]` catalog in `user_message.payload.text` and put
-   the calling convention and `tool_choice` in `custom_prompt`. By default, set
+1. Render OpenAI `tools[]` + `tool_choice` into a `[Tool-use convention]`
+   instruction block appended to `user_message.payload.text` (there is no
+   system-prompt channel, so it has to ride in the body). Also set
    `web_search_enabled:false` to reduce the model "answering first" with its
    own web-search tool.
 2. The model emits calls as plain text
@@ -244,9 +245,10 @@ go through Quick's own cloud attachment flow — no desktop/device needed:
 3. `POST {base}qbs-event` with `{"eventType":"invokeAgent","eventBody":
    {"invokeAgent":{"path":"files/upload/<threadId>","queryParams":
    {"_method":"POST"},"body":{"attachmentId":…},"workingSessionId":<uuid>,
-   "outpostId":<uuid>}}}`. `outpostId` MUST be a non-empty random UUID
+   "outpostId":<uuid>}}}`. `outpostId` MUST be a non-empty UUID
    (empty → HTTP 500 validation error) but does NOT need to match the
-   WebSocket's outpostId — the socket keeps its own (empty) id;
+   WebSocket's outpostId (the plugin passes the account's device id, random
+   only as a fallback);
    `workingSessionId` can be any fresh UUID. The response's
    `eventResponse.invokeAgentResponse` may be an object or a JSON string;
    unwrap `.api_response` if present, check `status` (if present) is 2xx,
@@ -288,6 +290,19 @@ measured `input_tokens≈67k`, `cache_read_tokens≈67k` (prompt-cache hit),
 `system_prompt`); the ~62k core (built-in tool definitions etc.) always stays.
 Other `surfaceType`s (`INBOUND_MCP`, `WEB`, `TEAMS`) that would load a smaller
 toolset are rejected at the WS handshake for desktop tokens.
+
+On the local outpost, Smart did not retrieve inventory labels placed in
+`system_prompt` in tests with 124 bytes and 40 KiB of instructions. It
+retrieved the first and final labels at both sizes from `custom_prompt`.
+Re-checked on direct (OAuth) sessions with two accounts, Smart and Fast:
+labels in `system_prompt` were recalled 0/8 times, in `custom_prompt` 8/8.
+The adapter uses that field for caller instructions and keeps the persona
+override short. A permission review keeps its entire policy: when the policy
+exceeds the frame cap it is primed verbatim into a dedicated thread's history
+as a few user_message turns (cached per policy hash, rotated after ~40 reviews
+or ~384 KB of transcripts, small pool for concurrent checks), and the review
+turn carries only the transcript plus a short instruction. A policy beyond
+~8 chunks (~400 KB) still fails closed with HTTP 413.
 
 ## 6. Known pitfalls
 
