@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { handleChatCompletions } from '../lib/handler.mjs'
 import { createToolCallParser } from '../lib/tools.mjs'
 import { createSessionStore } from '../lib/sessions.mjs'
+import { pickImages } from '../lib/translate.mjs'
 import { startFakeQuick } from './helpers/fake-quick.mjs'
 
 const done = (text) => [{ type: 'message_complete', payload: { text } }]
@@ -133,6 +134,203 @@ test('Claude Desktop <system-reminder> blocks move to custom_prompt and strip pe
     assert.equal(m2.threadId, m1.threadId, 'real Turn 2 reuses original clean threadId')
     assert.ok(!m2.payload.text.includes('SUGGESTION MODE'))
     assert.ok(m2.payload.custom_prompt.includes('# Ethan 的全局协作规则'), 'CLAUDE.md still present on reused Turn 2')
+  } finally {
+    await f.close()
+  }
+})
+
+function mockUploadFetch(uploaded = []) {
+  return async (url, init = {}) => {
+    const u = String(url)
+    if (u.includes('upload-attachment')) {
+      uploaded.push({ url: u, size: init.body?.length ?? 0 })
+      return new Response(JSON.stringify({ attachmentId: 'att-txt-1' }), { status: 200 })
+    }
+    if (u.includes('attachment-dlp-status')) {
+      return new Response(JSON.stringify({ dlpJobStatus: 'COMPLETED', policyAction: 'ALLOW' }), { status: 200 })
+    }
+    if (u.includes('qbs-event')) {
+      return new Response(JSON.stringify({
+        eventResponse: { invokeAgentResponse: JSON.stringify({ status: 200, body: JSON.stringify({ path: '/data/s3files/thread/attached_files/context.txt' }) }) },
+      }), { status: 200 })
+    }
+    return new Response('{}', { status: 404 })
+  }
+}
+
+test('3-tier overflow routing: 40KB fits inline, 70KB warm tool_result offloads to .txt, 100KB cold tool turn primes on fast', async () => {
+  const f = await startFakeQuick()
+  try {
+    const outpost = {
+      session: async () => ({ id_token: 'tok', actor_arn: 'arn:test', ws_host: `ws://127.0.0.1:${f.port}`, tenant_url: 'https://quick.example' }),
+      outpostId: async () => 'dev-test',
+    }
+    const outpostMgr = { ensure: async () => outpost }
+    const sessions = createSessionStore()
+    const uploaded = []
+    const fetchImpl = mockUploadFetch(uploaded)
+    const tools = [{ type: 'function', function: { name: 'Read', description: 'Read file', parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } } }]
+    const systemPrompt = [
+      "You are Claude Code, Anthropic's official CLI for Claude.",
+      'generic harness prose '.repeat(1200), // ~26KB generic prose
+      '# Environment\nYou have been invoked in the following environment:\nPlatform: darwin\nCWD: /Users/ethan',
+    ].join('\n')
+
+    // Turn 1: establish warm thread
+    const r1 = await handleChatCompletions({
+      body: { model: 'smart', tools, messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: 'start' }] },
+      outpostMgr, sessions, options: { sessionKey: 'sess-overflow', fetchImpl },
+    })
+    assert.equal(r1.status, 200)
+    const j1 = await r1.json()
+    const a1 = j1.choices[0].message.content
+
+    // Turn 2 (warm): 40KB Read tool_result must fit in 1 single frame without OOB upload or truncation!
+    const read40k = 'LINE_40K_DATA '.repeat(2800) + 'TAIL_40K_MARKER'
+    const r2 = await handleChatCompletions({
+      body: {
+        model: 'smart', tools,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: 'start' },
+          { role: 'assistant', content: a1 },
+          { role: 'tool', name: 'Read', tool_call_id: 'call_1', content: read40k },
+        ],
+      },
+      outpostMgr, sessions, options: { sessionKey: 'sess-overflow', fetchImpl },
+    })
+    assert.equal(r2.status, 200)
+    const j2 = await r2.json()
+    const a2 = j2.choices[0].message.content
+    assert.equal(uploaded.length, 0, '40KB warm Read fits inline thanks to essentialBytes reservation')
+    const m2 = f.state.userMessages[1]
+    assert.equal(m2.threadId, f.state.userMessages[0].threadId, 'Turn 2 reuses Turn 1 threadId')
+    assert.ok(m2.payload.text.includes('TAIL_40K_MARKER'), '40KB Read delivered intact inline')
+
+    // Turn 3 (warm): 70KB Read tool_result offloads to .txt cloud attachment in 1 turn
+    const read70k = 'LINE_65K_DATA '.repeat(5000) + 'TAIL_65K_MARKER'
+    const r3 = await handleChatCompletions({
+      body: {
+        model: 'smart', tools,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: 'start' },
+          { role: 'assistant', content: a1 },
+          { role: 'tool', name: 'Read', tool_call_id: 'call_1', content: read40k },
+          { role: 'assistant', content: a2 },
+          { role: 'tool', name: 'Read', tool_call_id: 'call_2', content: read70k },
+        ],
+      },
+      outpostMgr, sessions, options: { sessionKey: 'sess-overflow', fetchImpl },
+    })
+    assert.equal(r3.status, 200)
+    await r3.json()
+    assert.equal(uploaded.length, 1, '70KB warm Read uploaded once as context.txt')
+    const m3 = f.state.userMessages[2]
+    assert.equal(m3.threadId, f.state.userMessages[0].threadId, 'Turn 3 reuses warm threadId')
+    assert.equal(m3.payload.attachments?.length, 1)
+    assert.equal(m3.payload.attachments[0].type, 'file')
+    assert.equal(m3.payload.attachments[0].mimeType, 'text/plain')
+    assert.equal(m3.payload.attachments[0].name, 'context.txt')
+
+    // Turn 4 (cold start, 100KB with client tools): primes on fast/off with NO attachments, final on smart
+    const bigCold = 'COLD_HISTORY_LINE\n'.repeat(5500) + 'COLD_FINAL_MARKER'
+    const r4 = await handleChatCompletions({
+      body: {
+        model: 'smart', tools,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: bigCold },
+        ],
+      },
+      outpostMgr, sessions: createSessionStore(), options: { sessionKey: 'sess-cold-prime', fetchImpl },
+    })
+    assert.equal(r4.status, 200)
+    await r4.json()
+    assert.equal(uploaded.length, 1, 'cold 100KB with client tools must NOT upload .txt attachment')
+    const coldMsgs = f.state.userMessages.slice(3)
+    assert.equal(coldMsgs.length, 3, '2 fast priming chunks + 1 final smart turn')
+    assert.equal(coldMsgs[0].payload.agent_mode, 'fast')
+    assert.equal(coldMsgs[0].payload.thinking_effort, 'off')
+    assert.equal(coldMsgs[0].payload.attachments, undefined)
+    assert.equal(coldMsgs[1].payload.agent_mode, 'fast')
+    assert.equal(coldMsgs[1].payload.thinking_effort, 'off')
+    assert.equal(coldMsgs[2].payload.agent_mode, 'smart')
+    assert.equal(coldMsgs[2].threadId, coldMsgs[0].threadId, 'all chunks share the same threadId')
+    assert.ok(coldMsgs[2].payload.text.includes('COLD_FINAL_MARKER'))
+  } finally {
+    await f.close()
+  }
+})
+
+test('native parity: direct_chat/incognito, 8MB image upload queue, PDF document upload, and edit_message retry branch', async () => {
+  // 1. 8MB image fits within new 10MB upload cap
+  const bigImgB64 = 'A'.repeat(10_700_000) // ~8MB decoded
+  const picked = pickImages([{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${bigImgB64}` } }] }], 40 * 1024, { upload: true })
+  assert.equal(picked.toUpload.length, 1, '8MB image is queued for upload instead of skipped')
+  assert.equal(picked.skipped, 0)
+
+  const f = await startFakeQuick()
+  try {
+    const outpost = {
+      session: async () => ({ id_token: 'tok', actor_arn: 'arn:test', ws_host: `ws://127.0.0.1:${f.port}`, tenant_url: 'https://quick.example' }),
+      outpostId: async () => 'dev-test',
+    }
+    const outpostMgr = { ensure: async () => outpost }
+    const sessions = createSessionStore()
+    const uploaded = []
+    const fetchImpl = mockUploadFetch(uploaded)
+    const tools = [{ type: 'function', function: { name: 'Bash', description: 'Run command', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } } }]
+
+    // 2. Turn with tools and no attachments -> direct_chat: true & incognito: true
+    const r1 = await handleChatCompletions({
+      body: { model: 'smart', tools, messages: [{ role: 'user', content: 'first prompt' }] },
+      outpostMgr, sessions, options: { sessionKey: 'sess-parity', fetchImpl },
+    })
+    assert.equal(r1.status, 200)
+    await r1.json()
+    const m1 = f.state.userMessages[0]
+    assert.equal(m1.type, 'user_message')
+    assert.equal(m1.payload.direct_chat, true)
+    assert.equal(m1.payload.incognito, true)
+
+    // 3. Edit / retry the last user turn -> edit_message on the same threadId
+    const rEdit = await handleChatCompletions({
+      body: { model: 'smart', tools, messages: [{ role: 'user', content: 'edited prompt' }] },
+      outpostMgr, sessions, options: { sessionKey: 'sess-parity', fetchImpl },
+    })
+    assert.equal(rEdit.status, 200)
+    await rEdit.json()
+    const mEdit = f.state.userMessages[1]
+    assert.equal(mEdit.type, 'edit_message')
+    assert.equal(mEdit.threadId, m1.threadId, 'edit_message forks on the same threadId')
+    assert.equal(mEdit.payload.original_message_id, m1.payload.message_id)
+    assert.equal(mEdit.payload.root_session_id, m1.threadId)
+
+    // 4. PDF document block uploads via uploadFile and disables direct_chat
+    const pdfB64 = Buffer.from('%PDF-1.4 test').toString('base64')
+    const rPdf = await handleChatCompletions({
+      body: {
+        model: 'smart', tools,
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: 'summarize this pdf' },
+            { type: 'document', title: 'spec.pdf', source: { type: 'base64', media_type: 'application/pdf', data: pdfB64 } },
+          ],
+        }],
+      },
+      outpostMgr, sessions: createSessionStore(), options: { sessionKey: 'sess-pdf', fetchImpl },
+    })
+    assert.equal(rPdf.status, 200)
+    await rPdf.json()
+    assert.equal(uploaded.length, 1, 'PDF document uploaded via cloud attachment')
+    const mPdf = f.state.userMessages[2]
+    assert.equal(mPdf.payload.attachments?.length, 1)
+    assert.equal(mPdf.payload.attachments[0].type, 'file')
+    assert.equal(mPdf.payload.attachments[0].mimeType, 'application/pdf')
+    assert.equal(mPdf.payload.attachments[0].name, 'spec.pdf')
+    assert.equal(mPdf.payload.direct_chat, undefined, 'direct_chat is omitted when attachments are present')
   } finally {
     await f.close()
   }

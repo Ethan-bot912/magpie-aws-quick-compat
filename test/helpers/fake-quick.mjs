@@ -207,10 +207,10 @@ export async function startFakeQuick({ script, session, connectError, staleStop 
           }
           return
         }
-        if (t === 'user_message') {
+        if (t === 'user_message' || t === 'edit_message') {
           const p = inner.payload || {}
           const threadId = p.thread_id || ''
-          state.userMessages.push({ threadId, payload: p, at: Date.now() })
+          state.userMessages.push({ type: t, threadId, payload: p, at: Date.now() })
           Promise.resolve(script ? script(p, { threadId }) : defaultScript(p)).then((events) => {
             const list = Array.isArray(events) ? events : []
             for (const ev of list) sendEs(ev, threadId || ev.thread_id)
