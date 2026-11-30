@@ -121,7 +121,12 @@ export async function startFakeQuick({ script, session, connectError, staleStop 
   }
   const sockets = new Set()
 
-  const server = createServer()
+  const server = createServer((req, res) => {
+    // Plain HTTP endpoints (upload-attachment etc.) are not part of the fake;
+    // answer 404 instead of leaving the connection hanging.
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ message: 'not found' }))
+  })
   server.on('upgrade', (req, socket) => {
     const key = req.headers['sec-websocket-key']
     if (!key) { socket.destroy(); return }

@@ -191,6 +191,15 @@ magpie login aws-quick              # 按提示选择登录方式
   小模型会逐渐退化成纯文本回答（agent 端表现为"没工具"）。每经过这么多
   提醒轮就重发一次完整工具规范重新锚定约定；模型用纯文本回答工具结果时
   会提前强制重锚。`0` 关闭定期重锚。
+- `instructionsAttachment`（默认 `false`，需显式开启）：为提示词提取的用户指令
+  （CLAUDE.md / AGENTS.md / `<user_instructions>`）超出其提示词预算时，设为
+  `true` 可以把完整文本上传为 `instructions.md` thread 文件附件而不是截断。
+  默认关闭，因为 Opus 级模型（smart）会把附件里的指令当成不可信数据，可能
+  拒绝为提示词注入（已实测验证）——只在 CLAUDE.md 超出消息帧的 fast/balanced
+  场景开启。
+- `toolConvention`（默认 `'json'`）：客户端工具呈现给模型的方式——`'json'` 要求
+  用 ```json 的 `need_tool` 块（所有模式可用）；`'tag'` 回退到旧的 `<tool_call>`
+  文本约定。
 
 ## 常见问题
 
@@ -210,15 +219,17 @@ magpie login aws-quick              # 按提示选择登录方式
   其他账号。
 - **工具调用是文本约定模拟**：Quick 的 agent 在服务端自带工具链（浏览器、本地文件、MCP 等），
   `tool_start`/`tool_result` 等事件由它自己执行、客户端只观测，`message_complete.tool_calls`
-  恒为空。客户端传入的 OpenAI `tools` 通过提示词注入为 `<tool_call>{json}</tool_call>`
-  文本约定，由插件解析成标准 `tool_calls` 返回；`tool` 角色的结果渲染为
+  恒为空。客户端传入的 OpenAI `tools` 在所有模式下都注入为诚实 JSON 约定——
+  模型用 ```json 的 `{"status":"need_tool","calls":[…]}` 块回复，由插件解析成
+  标准 `tool_calls` 返回（旧的 `<tool_call>` 措辞在 smart 上会被当成提示词注入
+  拒绝；JSON 形式在 fast、balanced、smart 上都实测成功）。`toolConvention: 'tag'`
+  可回退到旧的 `<tool_call>{json}</tool_call>` 约定；`tool` 角色的结果渲染为
   `[tool_result …]` 续接同一 thread。完整的工具说明每个 thread 只发一次，
   复用 thread 的后续轮次只带一段简短提醒：消息里的内容都会留在 Quick 的
   thread 历史里、计入上下文；每隔几轮（`toolSpecReanchorTurns`）会重发一次
   完整规范防止约定淡化。解析出的调用会按声明的 schema 校验，违规项随下一轮
   作为纠正提示发给模型，让它修正参数而不是重复同样的错误。可靠性取决于
-  模型遵守约定——已实测
-  `tool_choice:'required'` 下 smart/advanced 均能稳定产出；模型偶尔会先用
+  模型遵守约定；模型偶尔会先用
   自带工具（如联网搜索）直接作答，此时表现为普通文本回复。若模型改用
   Quick 自己的原生工具通道调用了客户端声明的工具，插件会识别该调用并按
   普通 `tool_calls` 返回，并在 Quick 把它重写成文本之前中止本轮。

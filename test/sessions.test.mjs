@@ -148,3 +148,49 @@ test('store persists to disk and a fresh instance resumes entries', async () => 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('notedClips survives a persist/reload round trip and unknown categories are dropped', async () => {
+  const { mkdtempSync, rmSync, readFileSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = await import('node:path')
+  const dir = mkdtempSync(path.join(tmpdir(), 'magpie-sess-'))
+  const file = path.join(dir, 'thread-sessions.json')
+  try {
+    const s1 = createSessionStore({ file, ttlMs: 60_000 })
+    s1.set('k1', { threadId: 'thread-abc', notedClips: ['system', 'history'] })
+    await new Promise((r) => setTimeout(r, 400))
+    const s2 = createSessionStore({ file, ttlMs: 60_000 })
+    assert.deepEqual(s2.take('k1')?.notedClips, ['system', 'history'])
+
+    // unknown category names are not resumed
+    const db = JSON.parse(readFileSync(file, 'utf8'))
+    const firstKey = Object.keys(db.entries)[0]
+    if (firstKey) {
+      db.entries[firstKey].notedClips = ['tools', 'bogus']
+      writeFileSync(file, JSON.stringify(db))
+      const s3 = createSessionStore({ file, ttlMs: 60_000 })
+      assert.deepEqual(s3.take(firstKey)?.notedClips, ['tools'])
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('instrHash/instrName survive a persist/reload round trip', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = await import('node:path')
+  const dir = mkdtempSync(path.join(tmpdir(), 'magpie-sess-'))
+  const file = path.join(dir, 'thread-sessions.json')
+  try {
+    const s1 = createSessionStore({ file, ttlMs: 60_000 })
+    s1.set('k1', { threadId: 'thread-abc', instrHash: '0123456789abcdef', instrName: 'instructions.md' })
+    await new Promise((r) => setTimeout(r, 400))
+    const s2 = createSessionStore({ file, ttlMs: 60_000 })
+    const e = s2.take('k1')
+    assert.equal(e?.instrHash, '0123456789abcdef')
+    assert.equal(e?.instrName, 'instructions.md')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { normalizeTools, aliasClientTools, aliasToolChoice, buildToolPreamble, createToolCallParser, slimSchema, createSourcesStripper } from '../lib/tools.mjs'
-import { byteLen } from '../lib/translate.mjs'
+import { byteLen, renderDelta } from '../lib/translate.mjs'
 
 test('normalizeTools keeps only named function tools', () => {
   const tools = normalizeTools([
@@ -319,3 +319,237 @@ test('aliasToolChoice rewrites named OpenAI and Anthropic tool choices', () => {
   )
 })
 
+
+// --- createHonestJsonParser (smart-mode streaming JSON) ---------------------
+
+import { createHonestJsonParser } from '../lib/tools.mjs'
+
+function feedChunks(stream, step) {
+  const p = createHonestJsonParser()
+  let text = ''
+  let pushText = ''
+  const calls = []
+  for (let i = 0; i < stream.length; i += step) {
+    const r = p.push(stream.slice(i, i + step))
+    text += r.text
+    pushText += r.text
+    calls.push(...r.calls)
+  }
+  const end = p.end()
+  text += end.text
+  calls.push(...end.calls)
+  return { text, pushText, calls, end }
+}
+
+function forEachStep(stream, fn) {
+  for (const step of [stream.length, 7, 1]) fn(feedChunks(stream, step), step)
+}
+
+test('honest parser streams plain Markdown out of push() before end()', () => {
+  const stream = 'Here is a long plain Markdown answer.\n\nIt has several paragraphs, some **bold** text, and a list:\n\n- one\n- two\n- three\n\nAnd a final line of prose.'
+  forEachStep(stream, ({ text, pushText, calls, end }, step) => {
+    assert.equal(text, stream, `step=${step} verbatim`)
+    assert.equal(calls.length, 0)
+    assert.equal(end.dropped, undefined)
+    assert.ok(pushText.length > stream.length / 2, `step=${step} most text must arrive from push(), got ${pushText.length}/${stream.length}`)
+  })
+})
+
+test('honest parser keeps a Write call whose content contains fences intact', () => {
+  const content = '# Demo\n```bash\nnpm i\n```\n'
+  const json = JSON.stringify({ status: 'need_tool', calls: [{ name: 'Write', input: { file_path: 'README.md', content } }] })
+  const stream = '```json\n' + json + '\n```\n'
+  forEachStep(stream, ({ text, calls, end }, step) => {
+    assert.equal(calls.length, 1, `step=${step} one call`)
+    assert.equal(calls[0].name, 'Write')
+    assert.equal(calls[0].arguments.content, content, `step=${step} content preserved exactly`)
+    assert.equal(calls[0].arguments.file_path, 'README.md')
+    assert.ok(!text.includes('need_tool'), `step=${step} no visible JSON`)
+    assert.ok(!text.includes('"file_path"'), `step=${step} no raw JSON text`)
+    assert.equal(end.dropped, undefined)
+  })
+})
+
+test('honest parser emits prose before the tool block as text', () => {
+  const json = JSON.stringify({ status: 'need_tool', calls: [{ name: 'Read', input: { file_path: '/tmp/a.txt' } }] })
+  const stream = '我来写入文件。\n\n```json\n' + json + '\n```\n'
+  forEachStep(stream, ({ text, calls }, step) => {
+    assert.equal(text.trim(), '我来写入文件。', `step=${step} prose visible`)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, 'Read')
+  })
+})
+
+test('honest parser passes a non-need_tool ```json config example through verbatim', () => {
+  const stream = 'Use this config:\n\n```json\n{"editor":{"tabSize":2},"features":["a","b"]}\n```\n\nThat is all.'
+  forEachStep(stream, ({ text, pushText, calls, end }, step) => {
+    assert.equal(text, stream, `step=${step} verbatim`)
+    assert.equal(calls.length, 0)
+    assert.equal(end.dropped, undefined)
+  })
+})
+
+test('honest parser streams a ```python block verbatim, never held', () => {
+  const stream = 'Try this:\n\n```python\nprint("hi")\nfor i in range(3):\n    print(i)\n```\n\nDone.'
+  forEachStep(stream, ({ text, pushText, calls, end }, step) => {
+    assert.equal(text, stream, `step=${step} verbatim`)
+    assert.equal(calls.length, 0)
+    assert.equal(end.dropped, undefined)
+    assert.ok(pushText.includes('print("hi")'), `step=${step} python body streams from push()`)
+  })
+})
+
+test('honest parser drops a stream cut mid-block with incomplete JSON', () => {
+  const stream = '```json\n{"status":"need_tool","calls":[{"name":"Write","input":{"file_path":"x","content":"abc'
+  forEachStep(stream, ({ text, calls, end }, step) => {
+    assert.equal(end.dropped, 'unterminated', `step=${step}`)
+    assert.equal(end.droppedName, 'Write')
+    assert.equal(calls.length, 0)
+    assert.ok(!text.includes('need_tool'), `step=${step} no raw JSON in text`)
+    assert.ok(!text.includes('"file_path"'), `step=${step} no partial JSON in text`)
+  })
+})
+
+test('honest parser salvages a stream cut after complete JSON but before the closing fence', () => {
+  const json = JSON.stringify({ status: 'need_tool', calls: [{ name: 'Write', input: { file_path: 'a.txt', content: 'hi' } }] })
+  const stream = '```json\n' + json + '\n'
+  forEachStep(stream, ({ calls, end }, step) => {
+    assert.equal(end.dropped, undefined, `step=${step} no drop`)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, 'Write')
+    assert.equal(calls[0].arguments.content, 'hi')
+  })
+})
+
+test('honest parser handles a bare unfenced need_tool JSON reply', () => {
+  const stream = JSON.stringify({ status: 'need_tool', calls: [{ name: 'Bash', input: { command: 'ls' } }] })
+  forEachStep(stream, ({ text, calls }, step) => {
+    assert.equal(calls.length, 1, `step=${step}`)
+    assert.equal(calls[0].name, 'Bash')
+    assert.equal(calls[0].arguments.command, 'ls')
+    assert.ok(!text.includes('need_tool'), `step=${step} no raw JSON text`)
+  })
+})
+
+test('honest parser emits two calls from one block', () => {
+  const json = JSON.stringify({
+    status: 'need_tool',
+    calls: [
+      { name: 'Read', input: { file_path: 'a.txt' } },
+      { name: 'Read', input: { file_path: 'b.txt' } },
+    ],
+  })
+  const stream = '```json\n' + json + '\n```\n'
+  forEachStep(stream, ({ calls }, step) => {
+    assert.equal(calls.length, 2, `step=${step}`)
+    assert.equal(calls[0].arguments.file_path, 'a.txt')
+    assert.equal(calls[1].arguments.file_path, 'b.txt')
+  })
+})
+
+test('honest parser flushes a non-tool block that never meets its close instead of dropping it', () => {
+  const stream = '示例：\n```\n{ echo "unbalanced\n```\n后面还有很重要的结论。'
+  forEachStep(stream, ({ text, calls, end }, step) => {
+    assert.equal(text, stream, `step=${step} full text verbatim`)
+    assert.equal(end.dropped, undefined, `step=${step} no drop`)
+    assert.equal(calls.length, 0)
+  })
+})
+
+
+// --- repairInvalidEscapes + Windows paths ------------------------------------
+
+import { repairInvalidEscapes, buildHonestJsonPrompt, rewriteMessagesForHonestJson } from '../lib/tools.mjs'
+
+test('JSON tool results retain the tail and report trimming at the frame budget', () => {
+  const tail = 'end-of-tool-output'
+  const rewrites = rewriteMessagesForHonestJson([
+    { role: 'tool', name: 'Read', content: 'detail '.repeat(5000) + tail },
+  ])
+  assert.ok(rewrites[0].content.includes(tail))
+  const stats = {}
+  const text = renderDelta(rewrites, { maxBytes: 16000, stats })
+  assert.ok(text.includes('Local CLI output for Read:'))
+  assert.ok(text.includes(tail))
+  assert.ok(text.includes('middle omitted to fit'))
+  assert.ok(byteLen(text) <= 16000)
+  assert.equal(stats.toolTruncated, true)
+})
+
+test('JSON prompt preserves a named tool choice without reintroducing XML tool instructions', () => {
+  const prompt = buildHonestJsonPrompt([{ name: 'Read' }, { name: 'Bash' }], '', [], {
+    toolChoice: { type: 'tool', name: 'Bash' },
+  })
+  assert.match(prompt, /request the "Bash" helper command in the need_tool block/)
+  assert.doesNotMatch(prompt, /<tool_call>/)
+})
+
+const BS = String.fromCharCode(92)
+
+test('repairInvalidEscapes doubles backslashes that start no valid escape', () => {
+  const bad = `{"file_path": "D:${BS}Mimir${BS}package.json"}`
+  assert.equal(JSON.parse(repairInvalidEscapes(bad)).file_path, `D:${BS}Mimir${BS}package.json`)
+})
+
+test('repairInvalidEscapes leaves valid escapes and valid JSON byte-identical', () => {
+  const valid = `{"file_path": "D:${BS}${BS}Mimir", "other": "a${BS}n${BS}t${BS}"b${BS}u0041"}`
+  assert.equal(repairInvalidEscapes(valid), valid, 'valid JSON never changes')
+  assert.equal(JSON.parse(repairInvalidEscapes(valid)).file_path, `D:${BS}Mimir`)
+})
+
+test('repairInvalidEscapes repairs a bad unicode escape to a literal backslash', () => {
+  const bad = `{"x": "a${BS}u12zz"}`
+  assert.equal(JSON.parse(repairInvalidEscapes(bad)).x, `a${BS}u12zz`)
+})
+
+test('repairInvalidEscapes never touches text outside string literals', () => {
+  const outside = `${BS}Mimir${BS}not-a-string {"x": 1}`
+  assert.equal(repairInvalidEscapes(outside), outside)
+})
+
+test('honest parser recovers a need_tool call with a single-backslash Windows path', () => {
+  const json = `{"status":"need_tool","calls":[{"name":"Read","input":{"file_path":"D:${BS}Mimir${BS}package.json"}}]}`
+  const stream = '```json\n' + json + '\n```\n'
+  forEachStep(stream, ({ text, calls }, step) => {
+    assert.equal(calls.length, 1, `step=${step}`)
+    assert.equal(calls[0].arguments.file_path, `D:${BS}Mimir${BS}package.json`, `step=${step} exact path`)
+    assert.ok(!text.includes('need_tool'), `step=${step} nothing shown as text`)
+  })
+})
+
+test('tag parser recovers a call with a single-backslash Windows path', () => {
+  const json = `{"name":"Write","arguments":{"file_path":"D:${BS}proj${BS}a.txt","content":"x"}}`
+  const stream = `<tool_call>${json}</tool_call>`
+  const p = createToolCallParser()
+  p.push(stream)
+  const end = p.end()
+  const calls = [...p.calls]
+  calls.push(...end.calls)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.file_path, `D:${BS}proj${BS}a.txt`)
+})
+
+test('buildHonestJsonPrompt renders the cwd with forward slashes and the path rule', () => {
+  const prompt = buildHonestJsonPrompt(
+    [{ name: 'Read', description: 'read', parameters: { type: 'object' } }],
+    `You are Claude Code.\nPrimary working directory: D:${BS}Mimir${BS}sub\nPlatform: win32`,
+    [],
+  )
+  assert.ok(prompt.includes('Working directory: D:/Mimir/sub'), 'cwd forward slashes')
+  assert.ok(!prompt.includes(`Working directory: D:${BS}Mimir`), 'no backslash cwd')
+  assert.ok(prompt.includes('3. Inside the JSON, write file paths with forward slashes (e.g. "D:/project/src/app.ts"), never backslashes.'), 'rule 3 line')
+})
+
+test('byte-based prefs cap never splits a multibyte character', () => {
+  const zh = '原则一二三四五六七八九十'
+  const body = zh.repeat(2000) // ~ tens of KB of 3-byte chars
+  const sys = 'Contents of /x/CLAUDE.md:\n\n' + body
+  for (const budget of [1000, 1001, 1002, 12288]) {
+    const prompt = buildHonestJsonPrompt([], sys, [], { prefsBudget: budget })
+    assert.ok(!prompt.includes('�'), `budget=${budget} no replacement char`)
+    const marker = prompt.split("User's personal preferences and instructions:\n")[1] ?? ''
+    assert.ok(byteLen(marker.trimEnd()) <= budget, `budget=${budget} within byte budget`)
+    // every char of the cut text is a full source char
+    for (const ch of marker.trimEnd()) assert.ok(zh.includes(ch) || ch.trim() === '', `budget=${budget} whole chars`)
+  }
+})

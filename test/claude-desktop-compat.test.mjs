@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { handleChatCompletions } from '../lib/handler.mjs'
 import { createToolCallParser } from '../lib/tools.mjs'
 import { createSessionStore } from '../lib/sessions.mjs'
-import { pickImages } from '../lib/translate.mjs'
+import { frameBytes, pickImages, UPSTREAM_TEXT_LIMIT } from '../lib/translate.mjs'
 import { startFakeQuick } from './helpers/fake-quick.mjs'
 
 const done = (text) => [{ type: 'message_complete', payload: { text } }]
@@ -95,7 +95,8 @@ test('Claude Desktop <system-reminder> blocks move to custom_prompt and strip pe
     assert.ok(!m1.payload.custom_prompt.includes('You are powered by the model named'))
     assert.ok(!m1.payload.custom_prompt.includes('OVERRIDE any default behavior'))
     assert.ok(!m1.payload.custom_prompt.includes('Co-Authored-By: Claude Opus'))
-    assert.ok(m1.payload.custom_prompt.includes('<tool_call>'), 'tool call protocol authorized in custom_prompt')
+    assert.ok(m1.payload.custom_prompt.includes('need_tool'), 'honest JSON tool protocol is authorized in custom_prompt')
+    assert.ok(!m1.payload.custom_prompt.includes('<tool_call>'), 'legacy tag framing stays out of the default prompt')
     assert.ok(m1.payload.custom_prompt.includes('fixed Windows surface tag'))
 
     // Simulate Claude Desktop's automatic post-turn [SUGGESTION MODE] request with same sessionKey:
@@ -143,7 +144,7 @@ function mockUploadFetch(uploaded = []) {
   return async (url, init = {}) => {
     const u = String(url)
     if (u.includes('upload-attachment')) {
-      uploaded.push({ url: u, size: init.body?.length ?? 0 })
+      uploaded.push({ url: u, body: Buffer.from(init.body).toString('utf8') })
       return new Response(JSON.stringify({ attachmentId: 'att-txt-1' }), { status: 200 })
     }
     if (u.includes('attachment-dlp-status')) {
@@ -226,6 +227,7 @@ test('3-tier overflow routing: 40KB fits inline, 70KB warm tool_result offloads 
     assert.equal(r3.status, 200)
     await r3.json()
     assert.equal(uploaded.length, 1, '70KB warm Read uploaded once as context.txt')
+    assert.ok(uploaded[0].body.includes(read70k), 'uploaded file contains the entire tool result')
     const m3 = f.state.userMessages[2]
     assert.equal(m3.threadId, f.state.userMessages[0].threadId, 'Turn 3 reuses warm threadId')
     assert.equal(m3.payload.attachments?.length, 1)
@@ -257,6 +259,7 @@ test('3-tier overflow routing: 40KB fits inline, 70KB warm tool_result offloads 
     assert.equal(coldMsgs[1].payload.thinking_effort, 'off')
     assert.equal(coldMsgs[2].payload.agent_mode, 'smart')
     assert.equal(coldMsgs[2].threadId, coldMsgs[0].threadId, 'all chunks share the same threadId')
+    for (const { threadId, payload } of coldMsgs) assert.ok(frameBytes(threadId, payload) <= UPSTREAM_TEXT_LIMIT)
     assert.ok(coldMsgs[2].payload.text.includes('COLD_FINAL_MARKER'))
   } finally {
     await f.close()
@@ -288,23 +291,33 @@ test('native parity: direct_chat/incognito, 8MB image upload queue, PDF document
       outpostMgr, sessions, options: { sessionKey: 'sess-parity', fetchImpl },
     })
     assert.equal(r1.status, 200)
-    await r1.json()
+    const firstReply = (await r1.json()).choices[0].message
     const m1 = f.state.userMessages[0]
     assert.equal(m1.type, 'user_message')
     assert.equal(m1.payload.direct_chat, true)
     assert.equal(m1.payload.incognito, true)
 
-    // 3. Edit / retry the last user turn -> edit_message on the same threadId
+    // 3. After a normal follow-up, editing that prompt must still use edit_message.
+    const history = [{ role: 'user', content: 'first prompt' }, firstReply]
+    const rFollow = await handleChatCompletions({
+      body: { model: 'smart', tools, messages: [...history, { role: 'user', content: 'follow-up prompt' }] },
+      outpostMgr, sessions, options: { sessionKey: 'sess-parity', fetchImpl },
+    })
+    assert.equal(rFollow.status, 200)
+    await rFollow.json()
+    const mFollow = f.state.userMessages[1]
+    assert.equal(mFollow.type, 'user_message')
+    assert.equal(mFollow.threadId, m1.threadId)
     const rEdit = await handleChatCompletions({
-      body: { model: 'smart', tools, messages: [{ role: 'user', content: 'edited prompt' }] },
+      body: { model: 'smart', tools, messages: [...history, { role: 'user', content: 'edited prompt' }] },
       outpostMgr, sessions, options: { sessionKey: 'sess-parity', fetchImpl },
     })
     assert.equal(rEdit.status, 200)
     await rEdit.json()
-    const mEdit = f.state.userMessages[1]
+    const mEdit = f.state.userMessages[2]
     assert.equal(mEdit.type, 'edit_message')
     assert.equal(mEdit.threadId, m1.threadId, 'edit_message forks on the same threadId')
-    assert.equal(mEdit.payload.original_message_id, m1.payload.message_id)
+    assert.equal(mEdit.payload.original_message_id, mFollow.payload.message_id)
     assert.equal(mEdit.payload.root_session_id, m1.threadId)
 
     // 4. PDF document block uploads via uploadFile and disables direct_chat
@@ -325,7 +338,7 @@ test('native parity: direct_chat/incognito, 8MB image upload queue, PDF document
     assert.equal(rPdf.status, 200)
     await rPdf.json()
     assert.equal(uploaded.length, 1, 'PDF document uploaded via cloud attachment')
-    const mPdf = f.state.userMessages[2]
+    const mPdf = f.state.userMessages[3]
     assert.equal(mPdf.payload.attachments?.length, 1)
     assert.equal(mPdf.payload.attachments[0].type, 'file')
     assert.equal(mPdf.payload.attachments[0].mimeType, 'application/pdf')

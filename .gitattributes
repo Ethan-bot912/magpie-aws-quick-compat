@@ -1,0 +1,3 @@
+# opencode2.mjs must stay byte-identical to magpie-community/plugins'
+# scripts/opencode2.mjs — the community checker fails on any difference.
+opencode2.mjs -text
