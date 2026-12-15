@@ -34,7 +34,17 @@ test('canonMessage tolerates assistant tool_calls and tool results', () => {
   const a = canonMessage({ role: 'assistant', content: 'x', tool_calls: [{ id: 'c1', function: { name: 'f', arguments: '{"a":1}' } }] })
   const b = canonMessage({ role: 'assistant', content: 'x', tool_calls: [{ id: 'c1', function: { name: 'f', arguments: '{"a":2}' } }] })
   assert.equal(a, b) // arguments don't affect identity
+  // own ids are the cross-subagent discriminator; only gateway text-call
+  // ids (call_text_N) are transport state that must not split the chain (#41)
   assert.ok(canonMessage({ role: 'tool', tool_call_id: 'c', content: 'r' }).startsWith('tool|c|'))
+  assert.equal(
+    canonMessage({ role: 'tool', tool_call_id: 'call_text_1', content: 'r' }),
+    canonMessage({ role: 'tool', tool_call_id: 'call_text_2', content: 'r' }),
+  )
+  assert.notEqual(
+    canonMessage({ role: 'tool', tool_call_id: 'c', content: 'r' }),
+    canonMessage({ role: 'tool', tool_call_id: 'call_text_1', content: 'r' }),
+  )
 })
 
 test('findContinuation matches an extended conversation', () => {
@@ -193,4 +203,74 @@ test('instrHash/instrName survive a persist/reload round trip', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('canonMessage strips adapter [quick] notes from assistant text only (#41)', () => {
+  const noted = 'answer.\n\n> [quick] 超过 Quick 单帧 64KB 上限：较早的对话或工具结果已截断'
+  assert.equal(canonMessage({ role: 'assistant', content: noted }), canonMessage({ role: 'assistant', content: 'answer.' }))
+  const calls = [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{}' } }]
+  assert.equal(
+    canonMessage({ role: 'assistant', content: noted, tool_calls: calls }),
+    canonMessage({ role: 'assistant', content: 'answer.', tool_calls: calls }),
+    'same with tool_calls present',
+  )
+  assert.notEqual(canonMessage({ role: 'user', content: '> [quick] x' }), canonMessage({ role: 'user', content: '' }), 'user messages are NOT stripped')
+})
+
+test('a call that leaked as text still reuses the thread when echoed as call_text_N (#41)', () => {
+  // The realistic magpie case: the adapter round-trips plugin ids verbatim, so
+  // call_text_N appears only when the call never became structured — it leaked
+  // as text (the pre-fix leak, or a client that re-parses on its own) — and the
+  // client/gateway echo strips the block and hands back gateway ids.
+  const store = createSessionStore()
+  const scope41 = sessionScope('acct', 'balanced', 'system', null)
+  const first = [{ role: 'user', content: 'hi' }]
+  const reply = replyMessage('Reading now.\n```json\n{"status":"need_tool","calls":[{"name":"Read","input":{"file_path":"/a"}}]}\n```', [])
+  const h = chainHashes(scope41, first)
+  store.set(extendHash(h[h.length - 1], reply), { threadId: 'thread-1', callIds: [] })
+  const echo = [
+    ...first,
+    { role: 'assistant', content: 'Reading now.', tool_calls: [{ id: 'call_text_1', type: 'function', function: { name: 'Read', arguments: '{"file_path":"/a"}' } }] },
+    { role: 'tool', tool_call_id: 'call_text_1', content: 'ok' },
+    { role: 'user', content: 'and then?' },
+  ]
+  const hit = findContinuation(store, chainHashes(scope41, echo), echo)
+  assert.ok(hit, 'the echo of the leaked call continues the same thread')
+  assert.equal(hit.entry.threadId, 'thread-1')
+})
+
+test('our own call ids discriminate subagents: same text, different id hashes differently (#41)', () => {
+  const mk = (id) => canonMessage({
+    role: 'assistant',
+    content: 'Reading now.',
+    tool_calls: [{ id, type: 'function', function: { name: 'Read', arguments: '{}' } }],
+  })
+  assert.notEqual(mk('call_A'), mk('call_B'), 'a subagent must not hash-match the parent thread')
+  assert.equal(mk('call_A'), mk('call_A'), 'the same echo still matches')
+  assert.notEqual(
+    canonMessage({ role: 'tool', tool_call_id: 'call_A', content: 'ok' }),
+    canonMessage({ role: 'tool', tool_call_id: 'call_B', content: 'ok' }),
+    'tool results keep their own id for the same reason',
+  )
+})
+
+test('a call block echoed as text hashes like the call it became (#41)', () => {
+  const asText = canonMessage({
+    role: 'assistant',
+    content: 'Checking.\n\n<tool_call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>',
+  })
+  const asCall = canonMessage({
+    role: 'assistant',
+    content: 'Checking.',
+    tool_calls: [{ id: 'call_text_9', function: { name: 'Read', arguments: '{"file_path":"/a"}' } }],
+  })
+  assert.equal(asText, asCall)
+  const fenced = canonMessage({
+    role: 'assistant',
+    content: 'Sure.\n```json\n{"status":"need_tool","calls":[{"name":"Read","input":{"file_path":"/a"}}]}\n```',
+    tool_calls: [{ id: 'call_x', function: { name: 'Read', arguments: '{}' } }],
+  })
+  // the markup is stripped even when structured calls are present: only the
+  // prose plus the call identities remain
+  assert.equal(fenced, canonMessage({ role: 'assistant', content: 'Sure.', tool_calls: [{ id: 'call_x', function: { name: 'Read', arguments: '{"other":1}' } }] }))
 })

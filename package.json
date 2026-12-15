@@ -1,6 +1,6 @@
 {
-  "name": "magpie-aws-quick-compat",
-  "version": "0.1.17-local.1",
+  "name": "magpie-aws-quick",
+  "version": "0.2.0-local.3",
   "description": "Amazon Quick provider for magpie and OpenCode with Claude Code tool-call compatibility",
   "type": "module",
   "main": "./opencode.mjs",

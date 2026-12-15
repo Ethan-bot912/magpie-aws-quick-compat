@@ -385,3 +385,27 @@ test('renderTranscript and renderDelta map tool names without mutating input mes
   assert.equal(msgs[2].name, 'web_search')
   assert.equal(delta[1].name, 'web_search')
 })
+
+test('squeezing an oversized system-reminder in history is not reported as a clip (#51)', () => {
+  const stats = {}
+  const big = `<system-reminder>${'skill-roster '.repeat(600)}</system-reminder>`
+  renderTranscript([
+    { role: 'user', content: `${big}\nhello` },
+    { role: 'assistant', content: 'ok' },
+    { role: 'user', content: 'next' },
+  ], '', { maxBytes: 47000, stats })
+  assert.deepEqual(stats, {})
+})
+
+test('renderDelta: a fresh tool-result user message is not capped at 20KB when budget remains (#51)', () => {
+  const stats = {}
+  const results = 'Local CLI output for Read:\n' + 'r'.repeat(21 * 1024)
+  const out = renderDelta([{ role: 'user', content: results }, { role: 'user', content: 'go on' }], { maxBytes: 43375, stats })
+  assert.ok(out.includes(results), 'the whole tool output is kept')
+  assert.deepEqual(stats, {})
+  const three = renderDelta([
+    { role: 'user', content: results }, { role: 'user', content: results }, { role: 'user', content: results }, { role: 'user', content: 'go on' },
+  ], { maxBytes: 43375, stats })
+  assert.ok(byteLen(three) <= 43375)
+  assert.equal(stats.truncated, true, 'a real overflow is still reported')
+})

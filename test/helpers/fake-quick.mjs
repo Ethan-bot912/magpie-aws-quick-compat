@@ -111,12 +111,14 @@ function wsEncode(payload, opcode = 2) {
  * @param {boolean} [opts.staleStop=true] emit the stopped turn's terminal-event
  *        tail after stop_generation (real Quick keeps flushing for ~0.3 s)
  */
-export async function startFakeQuick({ script, session, connectError, staleStop = true } = {}) {
+export async function startFakeQuick({ script, session, connectError, staleStop = true, onInner } = {}) {
   const state = {
     connections: 0,
     userMessages: [],   // decoded user_message payloads, in order
     sessionConnects: [],
     stopGenerations: [], // decoded stop_generation payloads, in order
+    approvals: [],
+    toolResults: [],
     pings: 0,
   }
   const sockets = new Set()
@@ -209,6 +211,24 @@ export async function startFakeQuick({ script, session, connectError, staleStop 
             // out so tests can observe events landing after the settle resolved.
             setTimeout(() => sendEs({ type: 'text_complete', payload: { text: '', message_id: 'stopped' } }, stid), 30)
             setTimeout(() => sendEs({ type: 'message_complete', payload: { text: '', message_id: 'stopped' } }, stid), 120)
+          }
+          return
+        }
+        if (t === 'tool_approval' || t === 'permission_denied') {
+          state.approvals.push(inner)
+          if (onInner) {
+            Promise.resolve(onInner(inner, { sendEs })).then((events) => {
+              for (const ev of Array.isArray(events) ? events : []) sendEs(ev, ev.thread_id || inner.sessionId)
+            }).catch(() => {})
+          }
+          return
+        }
+        if (t === 'tool_result') {
+          state.toolResults.push(inner.payload || {})
+          if (onInner) {
+            Promise.resolve(onInner(inner, { sendEs })).then((events) => {
+              for (const ev of Array.isArray(events) ? events : []) sendEs(ev, ev.thread_id || state.sessionConnects.at(-1)?.session_id)
+            }).catch(() => {})
           }
           return
         }

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizeTools, aliasClientTools, aliasToolChoice, buildToolPreamble, createToolCallParser, slimSchema, createSourcesStripper } from '../lib/tools.mjs'
+import { normalizeTools, aliasClientTools, aliasToolChoice, buildToolPreamble, createToolCallParser, slimSchema, createSourcesStripper, rewriteMessagesForHonestJson } from '../lib/tools.mjs'
 import { byteLen, renderDelta } from '../lib/translate.mjs'
 
 test('normalizeTools keeps only named function tools', () => {
@@ -459,7 +459,7 @@ test('honest parser flushes a non-tool block that never meets its close instead 
 
 // --- repairInvalidEscapes + Windows paths ------------------------------------
 
-import { repairInvalidEscapes, buildHonestJsonPrompt, rewriteMessagesForHonestJson } from '../lib/tools.mjs'
+import { repairInvalidEscapes, buildHonestJsonPrompt } from '../lib/tools.mjs'
 
 test('JSON tool results retain the tail and report trimming at the frame budget', () => {
   const tail = 'end-of-tool-output'
@@ -552,4 +552,182 @@ test('byte-based prefs cap never splits a multibyte character', () => {
     // every char of the cut text is a full source char
     for (const ch of marker.trimEnd()) assert.ok(zh.includes(ch) || ch.trim() === '', `budget=${budget} whole chars`)
   }
+})
+
+test('honest prompt carries the client-persona line before the helper commands (#38)', () => {
+  const prompt = buildHonestJsonPrompt([{ name: 'Read', description: 'd', parameters: { type: 'object' } }], '', [])
+  const line = 'My local CLI is an agent app with its own name and persona.'
+  assert.ok(prompt.includes(line), 'persona line present')
+  assert.ok(prompt.includes('does not change who you are, your task, or your answer'), 'full sentence present')
+  assert.ok(prompt.indexOf(line) < prompt.indexOf('Helper commands my local CLI supports'), 'appears before the helper commands section')
+  assert.ok(prompt.indexOf(line) > prompt.indexOf('My local CLI checks whether'), 'appears after the intro line')
+})
+
+test('honest prompt tells the model to inspect the project instead of asking which codebase', () => {
+  const prompt = buildHonestJsonPrompt(
+    [{ name: 'Read', description: 'read', parameters: { type: 'object' } }],
+    'You are Claude Code.\nPrimary working directory: /work/proj',
+    [],
+  )
+  assert.ok(prompt.includes('use the helper commands to inspect the current contents'), 'proactive inspection line')
+  assert.ok(prompt.includes('Do not ask me which codebase or files I mean'), 'no needless clarification')
+  assert.ok(prompt.includes('instead of pasting the contents into the reply'), 'write with tools, not paste')
+  assert.ok(prompt.includes('Working directory: /work/proj'), 'cwd still present')
+  assert.ok(
+    prompt.indexOf('How to use the helper commands') < prompt.indexOf('Helper commands my local CLI supports'),
+    'guidance precedes the command list',
+  )
+  // No tools → no helper guidance (the prompt is a preferences carrier then).
+  assert.ok(!buildHonestJsonPrompt([], '', []).includes('How to use the helper commands'))
+})
+
+test('json-mode parser takes a <tool_call> tag the model wrote anyway (#41)', () => {
+  const feed = (p, s) => {
+    let text = ''
+    const calls = []
+    for (const chunk of s.match(/[\s\S]{1,7}/g) ?? []) { const r = p.push(chunk); text += r.text; calls.push(...r.calls) }
+    const t = p.end(); text += t.text; calls.push(...t.calls)
+    return { text, calls, dropped: t.dropped }
+  }
+  const r = feed(createHonestJsonParser(), 'Checking now.\n<tool_call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>')
+  assert.equal(r.calls.length, 1)
+  assert.equal(r.calls[0].name, 'Read')
+  assert.deepEqual(r.calls[0].arguments, { file_path: '/a' })
+  assert.equal(r.text, 'Checking now.\n', 'the tag never reaches the client as text')
+})
+
+test('json-mode parser takes an inline need_tool object after prose (#43)', () => {
+  const p = createHonestJsonParser()
+  const body = 'Let me look.\n\n{"status": "need_tool", "calls": [{"name": "Bash", "input": {"command": "ls"}}]}\n'
+  let text = ''
+  const calls = []
+  for (const chunk of body.match(/[\s\S]{1,5}/g)) { const r = p.push(chunk); text += r.text; calls.push(...r.calls) }
+  const t = p.end(); text += t.text; calls.push(...t.calls)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: 'Bash', arguments: { command: 'ls' } })
+  assert.equal(text.trim(), 'Let me look.')
+})
+
+test('json-mode parser leaves prose and doc examples alone', () => {
+  const plain = 'I cannot use <tool_call> blocks directly.'
+  const p = createHonestJsonParser()
+  let text = ''
+  for (const chunk of plain.match(/[\s\S]{1,4}/g)) text += p.push(chunk).text
+  const t = p.end()
+  assert.equal(text + t.text, plain)
+  assert.equal(t.dropped, undefined)
+
+  const doc = 'Write it like this:\n```json\n{"name":"NotATool","arguments":{}}\n```\n'
+  const q = createHonestJsonParser({ isKnownTool: (n) => n === 'Read' })
+  let docText = ''
+  for (const chunk of doc.match(/[\s\S]{1,6}/g)) docText += q.push(chunk).text
+  const qt = q.end()
+  const all = docText + qt.text
+  assert.equal(qt.calls.length, 0, 'unknown tool name is not a call')
+  assert.ok(all.includes('NotATool'), 'the example survives as text')
+
+  const known = '```json\n{"name":"Read","arguments":{"file_path":"/a"}}\n```'
+  const s = createHonestJsonParser({ isKnownTool: (n) => n === 'Read' })
+  let knownText = ''
+  const knownCalls = []
+  for (const chunk of known.match(/[\s\S]{1,6}/g)) { const r = s.push(chunk); knownText += r.text; knownCalls.push(...r.calls) }
+  const st = s.end()
+  knownCalls.push(...st.calls)
+  assert.equal(knownCalls.length, 1, 'a known tool in a bare JSON block is a call')
+  assert.equal(knownText + st.text, '')
+})
+
+test('json-mode parser leaves tool-call shapes inside a code fence as text (#43)', () => {
+  const feed = (p, s) => {
+    let text = ''
+    const calls = []
+    for (const chunk of s.match(/[\s\S]{1,5}/g) ?? []) { const r = p.push(chunk); text += r.text; calls.push(...r.calls) }
+    const t = p.end(); text += t.text; calls.push(...t.calls)
+    return { text, calls, dropped: t.dropped }
+  }
+  // a <tool_call> example inside an ```xml fence must not parse
+  const xml = 'Here is how it looks:\n```xml\n<tool_call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>\n```\nDone.'
+  const r1 = feed(createHonestJsonParser(), xml)
+  assert.equal(r1.calls.length, 0, 'no call inside a code fence')
+  assert.equal(r1.text, xml, 'the example streams out verbatim')
+  assert.equal(r1.dropped, undefined)
+
+  // an inline need_tool object inside a ```js fence must not parse either
+  const js = 'Example:\n```js\nconst x = {"status":"need_tool","calls":[{"name":"Bash","input":{"command":"ls"}}]}\n```\nEnd.'
+  const r2 = feed(createHonestJsonParser(), js)
+  assert.equal(r2.calls.length, 0)
+  assert.equal(r2.text, js)
+  assert.equal(r2.dropped, undefined)
+
+  // outside a fence the same shapes still parse (regression guard)
+  const out = 'Reading.\n<tool_call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>'
+  const r3 = feed(createHonestJsonParser(), out)
+  assert.equal(r3.calls.length, 1)
+  assert.equal(r3.calls[0].name, 'Read')
+})
+
+test('system-reminder with a task-notification renders as a background-task report (#47)', () => {
+  const n = {
+    role: 'user',
+    content: '<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification><status>completed</status><result>REPORT</result></task-notification>\n</system-reminder>',
+  }
+  const out = rewriteMessagesForHonestJson([n], [n], (x) => x)
+  const content = out[0].content
+  assert.equal(typeof content, 'string')
+  assert.ok(content.includes('Local CLI output for background task (completed):'), 'trusted tool-result wording')
+  assert.ok(content.includes('REPORT'), 'the report body survives')
+  assert.ok(!content.includes('system-reminder'), 'no reminder tag remains')
+  assert.ok(!content.includes('task-notification'), 'no notification tag remains')
+  assert.ok(!content.includes('SYSTEM NOTIFICATION'), 'the banner is dropped')
+})
+
+test('task-notification with id, summary and result renders all fields in order (#47)', () => {
+  const n = {
+    role: 'user',
+    content: '<system-reminder><task-notification><task-id>agent_abc123</task-id><status>completed</status><summary>SHORT</summary><result>LONG</result></task-notification></system-reminder>',
+  }
+  const content = rewriteMessagesForHonestJson([n], [n], (x) => x)[0].content
+  assert.ok(content.includes('background task agent_abc123 (completed):'), 'id and status in the heading')
+  assert.ok(content.includes('SHORT'), 'summary present')
+  assert.ok(content.includes('LONG'), 'result present')
+  assert.ok(content.indexOf('SHORT') < content.indexOf('LONG'), 'summary before result')
+})
+
+test('two task-notifications in one reminder both render, in order (#47)', () => {
+  const n = {
+    role: 'user',
+    content: '<system-reminder><task-notification><result>FIRST</result></task-notification><task-notification><result>SECOND</result></task-notification></system-reminder>',
+  }
+  const content = rewriteMessagesForHonestJson([n], [n], (x) => x)[0].content
+  assert.ok(content.includes('FIRST') && content.includes('SECOND'), 'both render')
+  assert.ok(content.indexOf('FIRST') < content.indexOf('SECOND'), 'in order')
+})
+
+test('reminder without a notification still strips; normal text survives (#47 regression)', () => {
+  const n = { role: 'user', content: '<system-reminder>noise</system-reminder>hi' }
+  const content = rewriteMessagesForHonestJson([n], [n], (x) => x)[0].content
+  assert.equal(content, 'hi')
+})
+
+test('array content text parts render task-notifications the same way (#47)', () => {
+  const n = {
+    role: 'user',
+    content: [{ type: 'text', text: '<system-reminder><task-notification><status>completed</status><result>REPORT</result></task-notification></system-reminder>' }],
+  }
+  const out = rewriteMessagesForHonestJson([n], [n], (x) => x)
+  const part = Array.isArray(out[0].content) ? out[0].content[0].text : out[0].content
+  assert.ok(part.includes('Local CLI output for background task (completed):'))
+  assert.ok(part.includes('REPORT'))
+})
+
+test('an overlong task-notification result is capped at 12000 chars (#47)', () => {
+  const big = 'R'.repeat(13000)
+  const n = {
+    role: 'user',
+    content: `<system-reminder><task-notification><result>${big}</result></task-notification></system-reminder>`,
+  }
+  const content = rewriteMessagesForHonestJson([n], [n], (x) => x)[0].content
+  const body = content.split('\n```\n')[1] ?? ''
+  assert.ok(!content.includes('R'.repeat(12001)), 'capped at 12000 chars')
+  assert.ok(content.includes('R'.repeat(12000)), 'the first 12000 survive')
 })

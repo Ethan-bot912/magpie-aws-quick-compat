@@ -1,5 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { handleChatCompletions } from '../lib/handler.mjs'
 import { createToolCallParser } from '../lib/tools.mjs'
 import { createSessionStore } from '../lib/sessions.mjs'
@@ -161,6 +164,7 @@ function mockUploadFetch(uploaded = []) {
 
 test('3-tier overflow routing: 40KB fits inline, 70KB warm tool_result offloads to .txt, 100KB cold tool turn primes on fast', async () => {
   const f = await startFakeQuick()
+  const spillDir = mkdtempSync(path.join(os.tmpdir(), 'aws-quick-compat-spill-'))
   try {
     const outpost = {
       session: async () => ({ id_token: 'tok', actor_arn: 'arn:test', ws_host: `ws://127.0.0.1:${f.port}`, tenant_url: 'https://quick.example' }),
@@ -180,7 +184,7 @@ test('3-tier overflow routing: 40KB fits inline, 70KB warm tool_result offloads 
     // Turn 1: establish warm thread
     const r1 = await handleChatCompletions({
       body: { model: 'smart', tools, messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: 'start' }] },
-      outpostMgr, sessions, options: { sessionKey: 'sess-overflow', fetchImpl },
+      outpostMgr, sessions, options: { sessionKey: 'sess-overflow', fetchImpl, spillDir },
     })
     assert.equal(r1.status, 200)
     const j1 = await r1.json()
@@ -198,7 +202,7 @@ test('3-tier overflow routing: 40KB fits inline, 70KB warm tool_result offloads 
           { role: 'tool', name: 'Read', tool_call_id: 'call_1', content: read40k },
         ],
       },
-      outpostMgr, sessions, options: { sessionKey: 'sess-overflow', fetchImpl },
+      outpostMgr, sessions, options: { sessionKey: 'sess-overflow', fetchImpl, spillDir },
     })
     assert.equal(r2.status, 200)
     const j2 = await r2.json()
@@ -208,9 +212,9 @@ test('3-tier overflow routing: 40KB fits inline, 70KB warm tool_result offloads 
     assert.equal(m2.threadId, f.state.userMessages[0].threadId, 'Turn 2 reuses Turn 1 threadId')
     assert.ok(m2.payload.text.includes('TAIL_40K_MARKER'), '40KB Read delivered intact inline')
 
-    // Turn 3 (warm): 70KB Read tool_result offloads to .txt cloud attachment in 1 turn
+    // Turn 3a (warm, default local spill): 70KB tool_result stays inline via local spill/outline (no cloud upload, direct_chat intact)
     const read70k = 'LINE_65K_DATA '.repeat(5000) + 'TAIL_65K_MARKER'
-    const r3 = await handleChatCompletions({
+    const r3a = await handleChatCompletions({
       body: {
         model: 'smart', tools,
         messages: [
@@ -222,14 +226,41 @@ test('3-tier overflow routing: 40KB fits inline, 70KB warm tool_result offloads 
           { role: 'tool', name: 'Read', tool_call_id: 'call_2', content: read70k },
         ],
       },
-      outpostMgr, sessions, options: { sessionKey: 'sess-overflow', fetchImpl },
+      outpostMgr, sessions, options: { sessionKey: 'sess-overflow', fetchImpl, spillDir },
+    })
+    assert.equal(r3a.status, 200)
+    const j3a = await r3a.json()
+    const a3a = j3a.choices[0].message.content
+    assert.equal(uploaded.length, 0, '70KB warm Read with local tool spills/summarizes locally without cloud upload')
+    const m3a = f.state.userMessages[2]
+    assert.equal(m3a.threadId, f.state.userMessages[0].threadId, 'Turn 3a reuses warm threadId')
+    assert.equal(m3a.payload.attachments, undefined)
+    assert.equal(m3a.payload.direct_chat, true, 'direct_chat stays true with local spill')
+    assert.equal(m3a.payload.custom_prompt, f.state.userMessages[0].payload.custom_prompt, 'custom_prompt stays byte-identical')
+
+    // Turn 3b (warm, local spill disabled): 70KB tool_result offloads to .txt cloud attachment in 1 turn
+    const r3 = await handleChatCompletions({
+      body: {
+        model: 'smart', tools,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: 'start' },
+          { role: 'assistant', content: a1 },
+          { role: 'tool', name: 'Read', tool_call_id: 'call_1', content: read40k },
+          { role: 'assistant', content: a2 },
+          { role: 'tool', name: 'Read', tool_call_id: 'call_2', content: read70k },
+          { role: 'assistant', content: a3a },
+          { role: 'tool', name: 'Read', tool_call_id: 'call_3', content: read70k },
+        ],
+      },
+      outpostMgr, sessions, options: { sessionKey: 'sess-overflow', fetchImpl, spillDir, enableLocalSpill: false },
     })
     assert.equal(r3.status, 200)
     await r3.json()
-    assert.equal(uploaded.length, 1, '70KB warm Read uploaded once as context.txt')
+    assert.equal(uploaded.length, 1, '70KB warm Read with local spill disabled uploads once as context.txt')
     assert.ok(uploaded[0].body.includes(read70k), 'uploaded file contains the entire tool result')
-    const m3 = f.state.userMessages[2]
-    assert.equal(m3.threadId, f.state.userMessages[0].threadId, 'Turn 3 reuses warm threadId')
+    const m3 = f.state.userMessages[3]
+    assert.equal(m3.threadId, f.state.userMessages[0].threadId, 'Turn 3b reuses warm threadId')
     assert.equal(m3.payload.attachments?.length, 1)
     assert.equal(m3.payload.attachments[0].type, 'file')
     assert.equal(m3.payload.attachments[0].mimeType, 'text/plain')
@@ -245,23 +276,23 @@ test('3-tier overflow routing: 40KB fits inline, 70KB warm tool_result offloads 
           { role: 'user', content: bigCold },
         ],
       },
-      outpostMgr, sessions: createSessionStore(), options: { sessionKey: 'sess-cold-prime', fetchImpl },
+      outpostMgr, sessions: createSessionStore(), options: { sessionKey: 'sess-cold-prime', fetchImpl, spillDir },
     })
     assert.equal(r4.status, 200)
     await r4.json()
     assert.equal(uploaded.length, 1, 'cold 100KB with client tools must NOT upload .txt attachment')
-    const coldMsgs = f.state.userMessages.slice(3)
-    assert.equal(coldMsgs.length, 3, '2 fast priming chunks + 1 final smart turn')
+    const coldMsgs = f.state.userMessages.slice(4)
+    assert.equal(coldMsgs.length, 2, '1 fast 54KB priming chunk + 1 final smart turn (down from 3 frames)')
     assert.equal(coldMsgs[0].payload.agent_mode, 'fast')
     assert.equal(coldMsgs[0].payload.thinking_effort, 'off')
     assert.equal(coldMsgs[0].payload.attachments, undefined)
-    assert.equal(coldMsgs[1].payload.agent_mode, 'fast')
-    assert.equal(coldMsgs[1].payload.thinking_effort, 'off')
-    assert.equal(coldMsgs[2].payload.agent_mode, 'smart')
-    assert.equal(coldMsgs[2].threadId, coldMsgs[0].threadId, 'all chunks share the same threadId')
+    assert.equal(coldMsgs[1].payload.agent_mode, 'smart')
+    assert.notEqual(coldMsgs[1].payload.thinking_effort, 'medium')
+    assert.equal(coldMsgs[1].threadId, coldMsgs[0].threadId, 'all chunks share the same threadId')
     for (const { threadId, payload } of coldMsgs) assert.ok(frameBytes(threadId, payload) <= UPSTREAM_TEXT_LIMIT)
-    assert.ok(coldMsgs[2].payload.text.includes('COLD_FINAL_MARKER'))
+    assert.ok(coldMsgs[1].payload.text.includes('COLD_FINAL_MARKER'))
   } finally {
+    rmSync(spillDir, { recursive: true, force: true })
     await f.close()
   }
 })

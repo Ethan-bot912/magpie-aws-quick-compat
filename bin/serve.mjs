@@ -73,6 +73,12 @@ if (isMain) {
   if (process.env.QUICK_CACHE_DIR) options.cacheDir = process.env.QUICK_CACHE_DIR
   if (process.env.QUICK_OUTPOST_PORT) options.port = Number(process.env.QUICK_OUTPOST_PORT)
   if (process.env.QUICK_BUILD_STAGE) options.buildStage = process.env.QUICK_BUILD_STAGE
+  // Clip archive (opt-in): the turns dropped by the 60KB frame are written to
+  // <store>/threads/ and the frame points at them instead of only counting
+  // them. QUICK_CLIP_ARCHIVE=1 turns it on; QUICK_CLIP_ARCHIVE_UPLOAD=1 also
+  // uploads the file as a thread attachment.
+  if (/^(1|true|on|yes)$/i.test(process.env.QUICK_CLIP_ARCHIVE ?? '')) options.clipArchive = true
+  if (/^(1|true|on|yes)$/i.test(process.env.QUICK_CLIP_ARCHIVE_UPLOAD ?? '')) options.clipArchiveUpload = true
   const reuse = !/^(0|false|off|no)$/i.test(process.env.QUICK_SESSION_REUSE ?? '')
   const sessions = reuse
     ? createSessionStore({

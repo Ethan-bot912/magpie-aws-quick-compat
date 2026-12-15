@@ -1,10 +1,50 @@
 [English](README.md) | [中文](README.zh-CN.md)
 
-# magpie-aws-quick —— 在 magpie 里用你自己的 Amazon Quick（AWS Quick）账号
+# magpie-aws-quick
 
-把**你自己**的 Amazon Quick 登录态（浏览器 OAuth 或桌面端）接成 [magpie](https://github.com/yetone/magpie) 的一个 provider（`aws-quick`），
-这样经 magpie 路由的 Claude Code、Codex、Gemini CLI、OpenCode 等 Agent 都能用上 Quick 背后的模型
-（以 `magpie models | grep aws-quick` 列出的为准）。
+[![npm](https://img.shields.io/npm/v/magpie-aws-quick.svg)](https://www.npmjs.com/package/magpie-aws-quick)
+[![license](https://img.shields.io/npm/l/magpie-aws-quick.svg)](LICENSE)
+
+一个 OpenCode / [magpie](https://github.com/yetone/magpie) provider 插件（`aws-quick`），把**你自己**的
+Amazon Quick（AWS Quick）账号背后的模型提供给经 magpie 路由的各类 Agent：Claude Code、Codex、
+Gemini CLI、OpenCode、pi 等。可以用浏览器登录（OAuth），也可以复用 Quick 桌面端的登录态。
+
+## 架构
+
+```
+ Claude Code / Codex / OpenCode / pi …
+        │  Anthropic · Responses · Chat · Gemini
+        ▼
+ magpie 网关 (127.0.0.1:3425)
+        │  OpenAI Chat Completions（流式 / 非流式）
+        ▼
+ magpie-aws-quick ── 协议翻译 · 会话复用 · 工具桥接 · 额度
+        │  双向 WebSocket
+        │    上行：JSON 事件（user_message、session_connect、ping）
+        │    下行：AWS event-stream 帧 → OpenAI SSE 分块
+        ▼
+ Amazon Quick 对话服务（直连 OAuth 会话，或桌面端的本地 outpost）
+```
+
+## 工程要点
+
+- **流式协议翻译。** 解码 Quick 下行的 AWS event-stream 帧（`text_delta`、`thinking_delta`、
+  `turn_usage`、`message_complete` 及工具事件），实时转成 OpenAI SSE 的 `content`、
+  `reasoning_content`、`tool_calls` 和 `usage`，不缓冲整段回复。回合结束的判定与桌面端渲染层一致。
+- **增量哈希链会话复用。** Quick 在服务端按 thread 保存历史，客户端却每次重发完整记录。插件对消息
+  列表计算规范化哈希链，辅以 fuzzy 锚点和 session-key 兜底，精确定位续接点，复用的 thread 只发送新增
+  消息。跨账号切换、历史被改写时会安全地回退到新 thread。见[会话复用](#会话复用thread-reuse)。
+- **64KB 单帧上限下的分级压缩。** Quick 每个 `user_message` 帧上限 64KB。工具定义按完整 JSON
+  schema → 带类型签名 → 精简形式 → 仅名称逐级降级；系统提示词从末尾裁剪；较早的历史和工具结果最后才
+  截断。每个 thread 只提示一次具体截掉了什么。
+- **客户端工具桥接。** 客户端工具在用户本机执行，采用在 fast、balanced、smart 各档位都可靠的如实
+  JSON 工具约定。包括流式、识别代码块的解析器，不区分大小写的工具名归一，浅层参数校验并在下一轮让
+  模型纠正，以及与 Quick 内置工具重名时的别名映射。
+- **感知额度和套餐的路由。** 读取 Quick 的会话和月度用量窗口，把耗尽的窗口连同 `resetsAt` /
+  `Retry-After` 报告给 magpie；套餐不含 `advanced` 时降级到 `smart`。上游空回合保持为空，交给
+  magpie 重试或切换账号。
+- **无需真实账号的测试。** 230 多个 `node --test` 用例，其中近 80 个在进程内的模拟 Quick
+  WebSocket 服务器上端到端运行，覆盖流式输出、工具调用、会话复用、故障切换、额度和权限审核。
 
 > **推荐客户端：Claude Code 或 pi（pi-agent）。** 插件主要针对这两个客户端开发。在 Claude Code 里，
 > 工具调用、跨轮复用 Quick 会话、中断和大文件写入都做过端到端测试；pi 发的会话亲和头会用来持续复用同一个
@@ -12,9 +52,6 @@
 
 > **想直接用 Quick 原生桌面端？** 推荐 [aws-quick-manager](https://github.com/httpdone/aws-quick-manager)：
 > 在官方 Quick 客户端里一键切换账号，通过 Quick 的云端接口在账号之间转移会话，不需要反向代理。
-
-> ⚠️ 仅供个人使用自己的账号。这是驱动 Amazon Quick 桌面客户端的内部双向 WebSocket 协议
-> （非公开 API），很可能违反 AWS 服务条款，账号存在被限制/封禁的风险，后果自负。
 
 ## 工作方式
 
@@ -25,7 +62,7 @@ Agent ──(Anthropic / Responses / Chat / Gemini)──▶ magpie 网关 127.0
       ──(OpenAI Chat Completions)──▶ 本插件的 fetch ──▶ wss://<qbs-cell>/streaming/quickwork-chat-bidirectional-stream
 ```
 
-关键点：**不需要抓包、不需要代理、不需要改 app**。Amazon Quick 桌面端本身就内置一个
+关键点：**复用桌面端已经自带的组件，不拦截流量，也不修改任何程序**。Amazon Quick 桌面端本身就内置一个
 Python 后端（`quickwork-agent`，打包在 `resources/agent.zip` 里），以 `--outpost-only`
 模式独立运行后会在 `127.0.0.1:<port>` 暴露 `/health`、`/auth/status`、`/auth/sncs-session`、
 `/local/outpost-id` 等本地接口，并能读到桌面端保存在系统凭据存储里的登录态。
@@ -109,6 +146,12 @@ Quick 的 `user_message` 用 `agent_mode` 选择档位，服务端再路由到�
 
 `X-Magpie-Effort` 头（或 body 的 `reasoning_effort`/`thinking_effort`）映射到
 `thinking_effort`：`off/low/medium/high/max`。
+
+## 免责声明
+
+工程研究插件，用于个人使用及与自有账号的协议互操作。与 Amazon/AWS 无关联，也未获其认可。
+本插件使用与 Quick 桌面客户端相同的协议，该协议不是公开发布的 API，可能随时变更。请确认你的使用方式
+符合适用于你账号的 AWS 条款。本项目按原样提供，不附带任何担保（MIT）。
 
 ## 安装
 
@@ -284,7 +327,7 @@ npm test          # node --test test/*.test.mjs（fake WS server，无需真账�
 node _research/smoke-plugin.mjs fast   # 真实冒烟（需要本机 Quick 已登录）
 ```
 
-协议细节见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md)。研究过程与抓包记录在 `_research/`（不随插件发布）。
+协议细节见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md)。本地调试脚本放在 `_research/`（已被 git 忽略，不随插件发布）。
 
 ## 许可
 

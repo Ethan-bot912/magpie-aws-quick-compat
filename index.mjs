@@ -37,8 +37,12 @@
  *   oauthTimeoutMs how long to wait for the browser login (default 600000)
  *   headerWaitMs  streaming: send headers after this long even before first output (default 10000; 0 = wait for output)
  *   idleTimeoutMs abort a turn with no Quick progress for this long (default 300000; 0 = off); keepalives don't count
+ *   streamContinuations automatic in-stream continuations on mid-stream server cutoffs before visible output (default 1; 0 = off)
+ *   thinkOnlyStallMs a reasoning-only turn cut off after this long (and out of continuations) fails as a non-retryable 422 (default 240000)
  *   showQuickTools surface Quick's own tool_start events as [Quick: name] reasoning lines (default true)
  *   stableDeviceId direct sessions send a stable per-account device id as outpostId, like the desktop (default true; false = empty)
+ *   clipArchive   write the turns dropped by the 60KB frame to <store>/threads/ and point at them (default false; opt-in, writes your content to disk)
+ *   clipArchiveUpload also upload that file as a thread attachment (default false; opt-in, needs clipArchive)
  *   log          function(line) for plugin diagnostics
  *
  * Models are Quick's agent modes, not raw model ids:
@@ -48,6 +52,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createOutpostManager } from './lib/outpost.mjs'
 import { handleChatCompletions, handleModels } from './lib/handler.mjs'
+import { createNativeBridge } from './lib/native.mjs'
 import { createSessionStore, SESSION_DEFAULTS } from './lib/sessions.mjs'
 import { MODELS } from './lib/translate.mjs'
 import {
@@ -56,6 +61,7 @@ import {
 } from './lib/oauth.mjs'
 import { createCredManBackend, loadCredManSession, credManDeviceId } from './lib/credman.mjs'
 import { quickUsage } from './lib/usage.mjs'
+import { cleanupSpillDir } from './lib/spill.mjs'
 
 const PROVIDER = 'aws-quick'
 // Requests never reach this address: the loader's fetch intercepts them.
@@ -113,6 +119,47 @@ async function identityFor(outpost, fallback) {
   return fallback
 }
 
+const nativeBridges = new Map()
+
+function nativeBridgeFor(outpost, opts, identity) {
+  if (outpost?.direct !== true || typeof outpost.session !== 'function') return null
+  if (opts.nativeTools === false || opts.nativeTools === 'false' || process.env.AWS_QUICK_NATIVE === '0') return null
+  const key = String(opts.identityKey || identity || 'aws-quick')
+  const poolKey = `${key}|${opts.sessionDir || ''}|${opts.nativePrime ?? ''}|${opts.nativeSkipFast ?? ''}`
+  let bridge = nativeBridges.get(poolKey)
+  if (!bridge) {
+    bridge = createNativeBridge({
+      backend: outpost,
+      sessions: createSessionStore({ ttlMs: SESSION_DEFAULTS.ttlMs, max: SESSION_DEFAULTS.max }),
+      identity: `aws-quick-native|${key}`,
+      getUser: async () => {
+        try {
+          const store = createOAuthStore({ dir: opts.sessionDir })
+          const s = store.get(key) || {}
+          return { name: s.display_name || '', email: s.email || '', role: s.user_info?.role || '' }
+        } catch { return {} }
+      },
+      fetchImpl: opts.fetchImpl,
+      deviceId: () => {
+        if (typeof outpost.outpostId === 'function') return outpost.outpostId()
+        return oauthDeviceId(createOAuthStore({ dir: opts.sessionDir }), key)()
+      },
+      surfaceType: opts.surfaceType,
+      appVersion: opts.appVersion,
+      webSearchWithClientTools: opts.webSearchWithClientTools === true,
+      spillDir: opts.spillDir,
+      enableLocalSpill: opts.enableLocalSpill !== false,
+      nativePrime: opts.nativePrime,
+      nativeSkipFast: opts.nativeSkipFast !== false,
+      nativeQuietMs: opts.nativeQuietMs,
+      wsExtra: opts.wsExtra,
+      log: typeof opts.log === 'function' ? (l) => opts.log(l) : (l) => console.error(l),
+    })
+    nativeBridges.set(poolKey, bridge)
+  }
+  return bridge
+}
+
 function makeFetch(outpostMgr, opts, sessions) {
   return async function quickFetch(input, init) {
     const url = requestUrl(input)
@@ -138,6 +185,12 @@ function makeFetch(outpostMgr, opts, sessions) {
       return new Response(JSON.stringify({ error: { message: e?.message ?? String(e), type: 'api_error', code: 503 } }), { status: 503, headers: { 'content-type': 'application/json' } })
     }
     const identity = await identityFor(outpost, opts.identityKey || 'aws-quick')
+    const effortHeader = headerOf(input, init, 'x-magpie-effort')
+    const bridge = nativeBridgeFor(outpost, opts, identity)
+    if (bridge) {
+      const nativeRes = await bridge.handle(body, { effortHeader, signal: init?.signal })
+      if (nativeRes) return nativeRes
+    }
     // magpie stamps every request of a chat session with x-magpie-session;
     // other agents (pi) send their own affinity headers. Captured for the
     // session-keyed thread-reuse fallback.
@@ -149,7 +202,7 @@ function makeFetch(outpostMgr, opts, sessions) {
       outpostMgr,
       sessions,
       options: { ...opts, identity, sessionKey },
-      effortHeader: headerOf(input, init, 'x-magpie-effort'),
+      effortHeader,
       signal: init?.signal,
     })
   }
@@ -168,6 +221,7 @@ function makeSessions(opts) {
 
 export const AwsQuickAuthPlugin = async (_input, options) => {
   const opts = options && typeof options === 'object' ? options : {}
+  cleanupSpillDir(opts.spillDir)
   const outpostMgr = createOutpostManager(opts)
   const sessions = makeSessions(opts)
   // The account's backend by sign-in method: OAuth and Credential Manager chat
@@ -177,27 +231,43 @@ export const AwsQuickAuthPlugin = async (_input, options) => {
   // Direct sessions send a stable per-account device id as outpostId, like
   // the desktop does (stableDeviceId:false restores the empty value).
   const stableDeviceId = opts.stableDeviceId !== false
+  // Pool per-account backends so repeated loader() / usage() calls reuse the
+  // same object identity (and thus the same open QuickSocket via handler's WeakMap)
+  // instead of leaking old sockets and re-handshaking on every reload.
+  const backendPool = new Map()
   function backendFor(auth) {
     const key = auth?.type === 'api' ? auth.key : undefined
     if (!key) return null
-    if (auth?.metadata?.mode === 'oauth') {
-      const store = createOAuthStore({ dir: opts.sessionDir })
-      const backend = createDirectBackend({
-        load: () => store.get(key),
-        persist: (s) => store.set(key, s),
-        deviceId: stableDeviceId ? oauthDeviceId(store, key) : undefined,
-        fetchImpl: opts.fetchImpl,
-        log: opts.log,
-      })
-      return { key, apiKey: 'aws-quick-oauth', mgr: { ensure: () => backend.ensure() } }
+    const mode = auth?.metadata?.mode || 'local-outpost'
+    const poolKey = `${mode}:${key}`
+    if (mode === 'oauth') {
+      let cached = backendPool.get(poolKey)
+      if (!cached) {
+        const store = createOAuthStore({ dir: opts.sessionDir })
+        const backend = createDirectBackend({
+          load: () => store.get(key),
+          persist: (s) => store.set(key, s),
+          deviceId: stableDeviceId ? oauthDeviceId(store, key) : undefined,
+          fetchImpl: opts.fetchImpl,
+          log: opts.log,
+        })
+        cached = { key, apiKey: 'aws-quick-oauth', mgr: { ensure: () => backend.ensure() } }
+        backendPool.set(poolKey, cached)
+      }
+      return cached
     }
-    if (auth?.metadata?.mode === 'local-credman') {
-      const backend = createCredManBackend({
-        fetchImpl: opts.fetchImpl,
-        log: opts.log,
-        deviceId: stableDeviceId ? credManDeviceId({ dir: opts.sessionDir || undefined }) : undefined,
-      })
-      return { key, apiKey: 'aws-quick-local', mgr: { ensure: () => backend.ensure() } }
+    if (mode === 'local-credman') {
+      let cached = backendPool.get(poolKey)
+      if (!cached) {
+        const backend = createCredManBackend({
+          fetchImpl: opts.fetchImpl,
+          log: opts.log,
+          deviceId: stableDeviceId ? credManDeviceId({ dir: opts.sessionDir || undefined }) : undefined,
+        })
+        cached = { key, apiKey: 'aws-quick-local', mgr: { ensure: () => backend.ensure() } }
+        backendPool.set(poolKey, cached)
+      }
+      return cached
     }
     return { key, apiKey: 'aws-quick-local', mgr: outpostMgr }
   }

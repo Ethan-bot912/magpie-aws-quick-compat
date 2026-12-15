@@ -2429,6 +2429,31 @@ test('toolConvention: json is the default for every mode; tag restores the <tool
   }
 })
 
+test('json mode tells the model to inspect the project instead of asking which codebase', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  try {
+    const res = await handleChatCompletions({
+      body: {
+        model: 'fast', stream: false, tools: [fnTool('Read')],
+        messages: [
+          { role: 'system', content: 'You are Claude Code.\nPrimary working directory: /work/proj' },
+          { role: 'user', content: 'read codebase' },
+        ],
+      },
+      outpostMgr: fakeMgr(f),
+      sessions: createSessionStore(),
+      options: { identity: 'json-proactive-acct', log: () => {} },
+    })
+    await res.json()
+    const cp = f.state.userMessages.at(-1).payload.custom_prompt ?? ''
+    assert.ok(cp.includes('use the helper commands to inspect the current contents'), 'json prompt steers tool use')
+    assert.ok(cp.includes('Do not ask me which codebase or files I mean'), 'json prompt forbids needless clarification')
+    assert.ok(cp.includes('Working directory: /work/proj'), 'cwd reaches the model')
+  } finally {
+    await f.close()
+  }
+})
+
 test('dynamic budget: 25KB preferences with a small system prompt ride the prompt whole, no upload, no note', async () => {
   const f = await startFakeQuick({ script: smallAnswerScript })
   const calls = []
@@ -2472,7 +2497,7 @@ test('dynamic budget: 60KB preferences are capped at the budget with a note; the
 })
 
 test('rule 4 (no connected device) rides the honest prompt on direct backends only', async () => {
-  const RULE4 = '4. My files live only on my machine.'
+  const RULE4 = '4. My files, apps and shell live on my machine'
   // direct backend + tools → present
   {
     const f = await startFakeQuick({ script: smallAnswerScript })
@@ -2520,5 +2545,401 @@ test('rule 4 (no connected device) rides the honest prompt on direct backends on
     } finally {
       await f.close()
     }
+  }
+})
+
+test('JSON path canonicalizes tool names to the client spelling (#36 regression)', async () => {
+  const f = await startFakeQuick({
+    script: () => {
+      const reply = '```json\n{"status":"need_tool","calls":[{"name":"Read","input":{"file_path":"/tmp/a.txt"}}]}\n```'
+      return [{ type: 'text_delta', payload: { delta: reply } }, { type: 'message_complete', payload: { text: reply } }]
+    },
+  })
+  try {
+    const res = await handleChatCompletions({
+      body: {
+        model: 'fast',
+        tools: [{ type: 'function', function: { name: 'read', description: 'read a file', parameters: { type: 'object', required: ['file_path'], properties: { file_path: { type: 'string' } } } } }],
+        messages: [{ role: 'user', content: 'read it' }],
+      },
+      outpostMgr: fakeMgr(f),
+      sessions: createSessionStore(),
+      options: { identity: 'canon-name-acct', log: () => {} },
+    })
+    assert.equal(res.status, 200)
+    const msg = (await res.json()).choices[0].message
+    assert.equal(msg.tool_calls.length, 1)
+    assert.equal(msg.tool_calls[0].function.name, 'read', 'emitted name keeps the exact client spelling')
+    assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), { file_path: '/tmp/a.txt' })
+  } finally {
+    await f.close()
+  }
+})
+
+test('JSON path restores the web_search alias (client_web_search → web_search)', async () => {
+  const f = await startFakeQuick({
+    script: () => {
+      const reply = '```json\n{"status":"need_tool","calls":[{"name":"client_web_search","input":{"query":"node 24"}}]}\n```'
+      return [{ type: 'text_delta', payload: { delta: reply } }, { type: 'message_complete', payload: { text: reply } }]
+    },
+  })
+  try {
+    const res = await handleChatCompletions({
+      body: {
+        model: 'fast',
+        tools: [{ type: 'function', function: { name: 'web_search', parameters: { type: 'object', required: ['query'], properties: { query: { type: 'string' } } } } }],
+        messages: [{ role: 'user', content: 'search latest release' }],
+      },
+      outpostMgr: fakeMgr(f),
+      sessions: createSessionStore(),
+      options: { identity: 'ws-json-alias-acct', log: () => {} },
+    })
+    assert.equal(res.status, 200)
+    const msg = (await res.json()).choices[0].message
+    assert.equal(msg.tool_calls.length, 1)
+    assert.equal(msg.tool_calls[0].function.name, 'web_search', 'upstream alias restored to the client name')
+  } finally {
+    await f.close()
+  }
+})
+
+test('thread reuse survives the client echoing an adapter [quick] note inside assistant content (#41)', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  try {
+    const sessions = createSessionStore()
+    const opts = { toolConvention: 'tag', identity: 'note-reuse-acct', log: () => {} }
+    const mgr = fakeMgr(f)
+    const sys = bigSystemPrompt(70)
+    const msgs1 = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
+    const r1 = await handleChatCompletions({
+      body: { model: 'fast', stream: true, messages: msgs1 },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    const ev1 = await readSse(r1)
+    const echo = ev1.filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    assert.ok(echo.includes('> [quick]'), 'turn 1 content carries the note as the client sees it')
+    assert.ok(echo.includes('answer.'))
+
+    // turn 2 echoes the note inside the assistant content, exactly like a client would
+    const msgs2 = [...msgs1, { role: 'assistant', content: echo }, { role: 'user', content: 'next question' }]
+    const r2 = await handleChatCompletions({
+      body: { model: 'fast', stream: true, messages: msgs2 },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    const ev2 = await readSse(r2)
+    const full2 = ev2.filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    const ids = f.state.userMessages.map((m) => m.payload.thread_id)
+    assert.equal(ids[1], ids[0], 'turn 2 reuses turn 1\'s thread despite the echoed note')
+    assert.ok(!full2.includes('64KB'), 'the clip note does not repeat on the reused thread')
+  } finally {
+    await f.close()
+  }
+})
+
+test('a <tool_call> the model writes in JSON mode becomes our call, and the thread survives it (#41)', async () => {
+  const f = await startFakeQuick({
+    script: () => {
+      const reply = 'Reading now.\n<tool_call>{"name":"Read","arguments":{"file_path":"/tmp/a"}}</tool_call>'
+      return [{ type: 'text_delta', payload: { delta: reply } }, { type: 'message_complete', payload: { text: reply } }]
+    },
+  })
+  try {
+    const sessions = createSessionStore()
+    const opts = { identity: 'json-tag-leak-acct', log: () => {} } // json convention (default)
+    const mgr = fakeMgr(f)
+    const tool = fnTool('Read')
+    const msgs1 = [{ role: 'user', content: 'read /tmp/a' }]
+    const r1 = await handleChatCompletions({
+      body: { model: 'fast', stream: false, tools: [tool], messages: msgs1 },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    assert.equal(r1.status, 200)
+    const msg = (await r1.json()).choices[0].message
+    assert.equal(msg.tool_calls?.length, 1, 'the tag is surfaced as a call')
+    assert.match(msg.tool_calls[0].id, /^call_[0-9a-f]{24}$/, 'the id is ours, not the gateway text-call id')
+    assert.equal(msg.tool_calls[0].function.name, 'Read')
+    assert.equal(msg.content.trim(), 'Reading now.', 'the block never reaches the client as text')
+
+    const msgs2 = [
+      ...msgs1,
+      { role: 'assistant', content: msg.content, tool_calls: msg.tool_calls },
+      { role: 'tool', tool_call_id: msg.tool_calls[0].id, content: 'file body' },
+    ]
+    const r2 = await handleChatCompletions({
+      body: { model: 'fast', stream: false, tools: [tool], messages: msgs2 },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    assert.equal(r2.status, 200)
+    await r2.json()
+    const ids = f.state.userMessages.map((m) => m.payload.thread_id)
+    assert.equal(ids.length, 2)
+    assert.equal(ids[1], ids[0], 'the answering turn reuses the same Quick thread')
+  } finally {
+    await f.close()
+  }
+})
+
+test('the 64KB note does not replay when the same chat loses its thread (#43)', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  try {
+    const sessions = createSessionStore()
+    const opts = { toolConvention: 'tag', identity: 'clip-once-acct', sessionKey: 'chat-1', log: () => {} }
+    const mgr = fakeMgr(f)
+    const sys = bigSystemPrompt(70)
+    const msgs1 = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
+    const r1 = await handleChatCompletions({
+      body: { model: 'fast', stream: true, messages: msgs1 },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    const ev1 = await readSse(r1)
+    const full1 = ev1.filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    assert.ok(full1.includes('64KB'), 'first turn warns once')
+
+    // The client rewrote its history (compaction/rewind): no positional match,
+    // and nothing follows the last assistant message either, so the session
+    // fallback has no delta to append and turn 2 starts a fresh thread.
+    const msgs2 = [
+      { role: 'system', content: sys },
+      { role: 'user', content: 'hi there' }, // client-edited first turn: no prefix match
+      { role: 'assistant', content: 'answer.' },
+    ]
+    const r2 = await handleChatCompletions({
+      body: { model: 'fast', stream: true, messages: msgs2 },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    const ev2 = await readSse(r2)
+    const full2 = ev2.filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    const ids = f.state.userMessages.map((m) => m.payload.thread_id)
+    assert.notEqual(ids[1], ids[0], 'turn 2 is a fresh thread')
+    assert.ok(!full2.includes('64KB'), 'the note does not replay in the same chat')
+  } finally {
+    await f.close()
+  }
+})
+
+test('direct-backend no-tools prompt says so plainly; JSON mode points at the client tools (#44)', async () => {
+  // no tools → no client tools exist, so the prompt must not reference them
+  {
+    const f = await startFakeQuick({ script: smallAnswerScript })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'fast', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: directMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'cp-notools-acct', log: () => {} },
+      })
+      await res.json()
+      const cp = f.state.userMessages.at(-1).payload.custom_prompt ?? ''
+      assert.ok(cp.includes('say so plainly rather than attempting them'), 'no-tools prompt keeps the plain refusal wording')
+      assert.ok(!cp.includes('use the client tools listed in the message'), 'no client tools exist to point at')
+    } finally {
+      await f.close()
+    }
+  }
+  // JSON mode with tools → the PR wording points at the client tools
+  {
+    const f = await startFakeQuick({ script: smallAnswerScript })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'fast', stream: false, tools: [fnTool('Read')], messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: directMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'cp-json-acct', log: () => {} },
+      })
+      await res.json()
+      const cp = f.state.userMessages.at(-1).payload.custom_prompt ?? ''
+      assert.ok(cp.includes('use the client tools listed in the message instead of declining'), 'jsonMode points at the client tools')
+    } finally {
+      await f.close()
+    }
+  }
+})
+
+test('session-key fallback rejects gateway call_text_N results the entry never made (#41)', async () => {
+  // Subagents share the session key; accepting any call_text_N would let one
+  // subagent's results land on the parent's (or a sibling's) thread.
+  const sessions = createSessionStore()
+  const tools = [fnTool('Read')]
+  const call = (messages) => handleChatCompletions({
+    body: { model: 'fast', messages, tools },
+    outpostMgr: fakeMgr(fake),
+    sessions,
+    options: { toolConvention: 'tag', identity: 'sub-gw-acct', sessionKey: 'cc-session-gw', log: () => {} },
+  })
+  // sibling subagent B answers last, so it owns the session-key entry
+  await (await call([{ role: 'user', content: 'agent A: read a.py' }])).json()
+  await (await call([{ role: 'user', content: 'agent B: read b.py' }])).json()
+  const before = fake.state.userMessages.length
+  const r = await call([
+    { role: 'user', content: 'agent A: read a.py (rewritten)' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'call_text_1', type: 'function', function: { name: 'Read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'call_text_1', content: 'def parse_csv(): ...' },
+  ])
+  await r.json()
+  const [tB, tA2] = [fake.state.userMessages[before - 1], fake.state.userMessages[before]]
+  assert.notEqual(tA2.threadId, tB.threadId, 'a gateway text-call id must not splice into the sibling thread')
+})
+
+test('mid-stream "Something went wrong" cutoff after reasoning drains stale tail and continues in-stream on the same thread', async () => {
+  let turnNum = 0
+  const f = await startFakeQuick({
+    script: () => {
+      turnNum++
+      if (turnNum === 1) {
+        return [
+          { type: 'message_start', payload: { role: 'assistant' } },
+          { type: 'thinking_delta', payload: { delta: 'Planning the voxel village terrain and observation tower.' } },
+          // Partial buffered JSON tool call that never closed before the server cutoff.
+          { type: 'text_delta', payload: { delta: '```json\n{"status":"need_tool","calls":[{"name":"Write","input":{"content":"partial' } },
+          { type: 'error', payload: { message: 'Something went wrong — please try again.' } },
+          // Quick flushes the killed turn's trailing turn_usage + message_complete right after error.
+          { type: 'turn_usage', payload: { input_tokens: 100, output_tokens: 64000 } },
+          { type: 'message_complete', payload: {} },
+        ]
+      }
+      return [
+        { type: 'message_start', payload: { role: 'assistant' } },
+        { type: 'thinking_delta', payload: { delta: 'Resuming from observation tower and emitting Write.' } },
+        { type: 'text_delta', payload: { delta: '```json\n{"status":"need_tool","calls":[{"name":"Write","input":{"file_path":"scene.js","content":"ok"}}]}\n```' } },
+        { type: 'turn_usage', payload: { input_tokens: 120, output_tokens: 40 } },
+        { type: 'message_complete', payload: {} },
+      ]
+    },
+  })
+  try {
+    const res = await handleChatCompletions({
+      body: {
+        model: 'smart',
+        stream: true,
+        tools: [fnTool('Write')],
+        messages: [{ role: 'user', content: 'Build a voxel village' }],
+      },
+      outpostMgr: directMgr(f),
+      sessions: createSessionStore(),
+      options: { identity: 'cont-resume-acct', log: () => {} },
+    })
+    assert.equal(res.status, 200)
+    const events = await readSse(res)
+    assert.ok(!events.some((e) => e.error), 'no error chunk emitted to the client')
+    const calls = events.flatMap((e) => e.choices?.[0]?.delta?.tool_calls ?? [])
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].function.name, 'Write')
+    assert.deepEqual(JSON.parse(calls[0].function.arguments), { file_path: 'scene.js', content: 'ok' })
+    const reasoning = events.map((e) => e.choices?.[0]?.delta?.reasoning_content ?? '').join('')
+    assert.ok(reasoning.includes('Upstream stream interrupted'), 'surfaces a reasoning note when resuming')
+    assert.equal(f.state.userMessages.length, 2, 'sent original turn plus one continuation')
+    const [first, resumed] = f.state.userMessages.map(m => m.payload)
+    assert.ok(first.custom_prompt)
+    assert.equal(resumed.custom_prompt, first.custom_prompt)
+    assert.equal(resumed.system_prompt, first.system_prompt)
+
+    assert.equal(f.state.stopGenerations.length, 1, 'sent stop_generation to drain stale tail before continuing')
+    assert.equal(
+      f.state.userMessages[1].payload.thread_id,
+      f.state.userMessages[0].payload.thread_id,
+      'continuation reuses the exact same thread_id',
+    )
+    assert.ok(
+      f.state.userMessages[1].payload.text.includes('observation tower'),
+      'continuation carries the tail of captured reasoning',
+    )
+  } finally {
+    await f.close()
+  }
+})
+
+test('mid-stream continuation does not trigger before reasoning, after visible text, or when streamContinuations=0', async () => {
+  // 1) Fast "Something went wrong" with zero reasoning (e.g. plan-gating) must fail immediately.
+  {
+    const f = await startFakeQuick({
+      script: () => [{ type: 'error', payload: { message: 'Something went wrong — please try again.' } }],
+    })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: directMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'cont-noreason-acct', log: () => {} },
+      })
+      assert.equal(res.status, 502)
+      assert.equal(f.state.userMessages.length, 1)
+    } finally {
+      await f.close()
+    }
+  }
+  // 2) Visible text already emitted to the client must not trigger an in-stream continuation.
+  {
+    const f = await startFakeQuick({
+      script: () => [
+        { type: 'thinking_delta', payload: { delta: 'thinking...' } },
+        { type: 'text_delta', payload: { delta: 'Here is a visible answer that already streamed past the quota probe prefix.' } },
+        { type: 'error', payload: { message: 'Something went wrong — please try again.' } },
+      ],
+    })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: directMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'cont-hastext-acct', log: () => {} },
+      })
+      const events = await readSse(res)
+      assert.ok(events.some((e) => e.error), 'surfaces the error once visible text has already been emitted')
+      assert.equal(f.state.userMessages.length, 1)
+    } finally {
+      await f.close()
+    }
+  }
+  // 3) streamContinuations: 0 disables continuation even after reasoning.
+  {
+    const f = await startFakeQuick({
+      script: () => [
+        { type: 'thinking_delta', payload: { delta: 'deep reasoning...' } },
+        { type: 'error', payload: { message: 'Something went wrong — please try again.' } },
+      ],
+    })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'smart', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: directMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'cont-disabled-acct', streamContinuations: 0, log: () => {} },
+      })
+      const events = await readSse(res)
+      assert.ok(events.some((e) => e.error), 'surfaces error when streamContinuations is 0')
+      assert.equal(f.state.userMessages.length, 1)
+    } finally {
+      await f.close()
+    }
+  }
+})
+
+test('a long reasoning-only cutoff with no continuation left fails as a non-retryable 422 (#50)', async () => {
+  const script = () => [
+    { type: 'thinking_delta', payload: { delta: 'Still writing the HUD…' } },
+    { type: 'error', payload: { message: 'Something went wrong — please try again.' } },
+  ]
+  const f = await startFakeQuick({ script })
+  try {
+    const run = (extra, stream) => handleChatCompletions({
+      body: { model: 'smart', stream, messages: [{ role: 'user', content: 'build the whole game' }] },
+      outpostMgr: directMgr(f),
+      sessions: createSessionStore(),
+      options: { identity: 'stall-acct', streamContinuations: 0, log: () => {}, ...extra },
+    })
+    const res = await run({ thinkOnlyStallMs: 0 }, false)
+    assert.equal(res.status, 422)
+    const body = await res.json()
+    assert.equal(body.error.type, 'invalid_request_error')
+    assert.match(body.error.message, /拆成更小的步骤/)
+
+    const events = await readSse(await run({ thinkOnlyStallMs: 0 }, true))
+    const err = events.find((e) => e.error)?.error
+    assert.equal(err?.code, 422)
+
+    const quick = await run({}, false)
+    assert.equal(quick.status, 502, 'a short reasoning-only failure stays retryable')
+  } finally {
+    await f.close()
   }
 })

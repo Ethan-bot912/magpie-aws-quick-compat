@@ -3,9 +3,9 @@
 # Amazon Quick Chat Protocol (verified on v1.2.4660)
 
 This document records the wire protocol the plugin relies on. All fields come
-from reverse-engineering the desktop `app.asar` (`dist/main`, `dist/renderer`)
-plus live traffic captures. Sensitive values (tokens, account ids, tenant
-URLs) are always placeholders.
+from the desktop client's behavior and live sessions with the author's own
+account. Sensitive values (tokens, account ids, tenant URLs) are always
+placeholders.
 
 ## 1. Topology
 
